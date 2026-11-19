@@ -8,20 +8,20 @@ repos:
         entry: uv run --offline --no-sync ruff check
         language: system
         types: [python]
-        exclude: ^src/compare_attention/data/(sorting_source|tracking_source)/
+        exclude: ^src/compare_attention/(data/(sorting_source|tracking_source)/|models/_moba_moonshot\.py$)
       - id: ruff-format
         name: Ruff format (check only)
         entry: uv run --offline --no-sync ruff format --check
         language: system
         types: [python]
-        exclude: ^src/compare_attention/data/(sorting_source|tracking_source)/
+        exclude: ^src/compare_attention/(data/(sorting_source|tracking_source)/|models/_moba_moonshot\.py$)
       - id: pylint
         name: Pylint errors and fatal diagnostics
         entry: uv run --offline --no-sync pylint --disable=all --enable=E,F
         language: system
         types: [python]
         files: ^(src|tests|scripts)/
-        exclude: ^src/compare_attention/data/(sorting_source|tracking_source)/
+        exclude: ^src/compare_attention/(data/(sorting_source|tracking_source)/|models/_moba_moonshot\.py$)
       - id: pytest
         name: Portable CPU repository tests (not CUDA qualification)
         entry: >-
