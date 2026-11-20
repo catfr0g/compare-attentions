@@ -18,6 +18,7 @@ from compare_attention.train.config import (
 from compare_attention.train.flops_delta import delta_attention_cost
 
 POLICY = "algorithmic_matmul_conv_v2"
+MOBA_POLICY = "algorithmic_matmul_conv_moba_v1"
 
 
 @dataclass(frozen=True)
@@ -69,12 +70,43 @@ def _validate(config: TrainConfig) -> None:
         raise ValueError("block_size must cover the dataset sequence")
     if schedule.batch_size > dataset.n_train:
         raise ValueError("batch_size must not exceed the training split")
+    if model.attention == "moba" and schedule.dtype != "float16":
+        raise ValueError("MoBA training requires dtype float16")
     if (
         model.attention == "deltanet"
         and dataset.input_seq_len > DELTA_CHUNKED_ABOVE
         and schedule.dtype not in ("bfloat16", "float16")
     ):
         raise ValueError("deltanet sequences longer than 64 require bfloat16 or float16")
+
+
+def _moba_attention_cost(batch: int, time: int, model: GPT2Config):
+    block_size = model.moba_block_size
+    past_candidates = (time - 1) // block_size
+    past_top_k = model.moba_top_k - 1
+    routed = past_candidates > 0 and past_top_k > 0
+    contraction = 2 * batch * model.n_embd * model.n_layer
+    gate = 0
+    pairs = time * time
+    if routed:
+        # The gate is dense over every token and all nonfinal blocks in the batch.
+        gate = contraction * time * batch * past_candidates
+        pairs = sum(
+            length * (length + min(block, past_top_k) * block_size)
+            for block, start in enumerate(range(0, time, block_size))
+            for length in (min(block_size, time - start),)
+        )
+    qk = contraction * pairs
+    return {
+        "attention.routing": {"forward": gate, "backward": 0},
+        "attention.qk": {"forward": qk, "backward": 2 * qk},
+        "attention.av": {"forward": qk, "backward": 2 * qk},
+        "attention.qk_recompute": {"forward": 0, "backward": 2 * qk},
+    }, {
+        "block_size": block_size,
+        "top_k_including_current": model.moba_top_k,
+        "path": "routed" if routed else "whole_sequence_causal",
+    }
 
 
 def estimate_step(config: TrainConfig) -> StepFlops:
@@ -84,18 +116,23 @@ def estimate_step(config: TrainConfig) -> StepFlops:
     batch, time, width = (config.schedule.batch_size, config.dataset.input_seq_len, model.n_embd)
     tokens = batch * time
     breakdown = {}
+    routing = None
 
     def linear(name: str, inputs: int, outputs: int, layers: int = 1) -> None:
         forward = 2 * tokens * inputs * outputs * layers
         # Both floating-point input and weight require gradients at these sites.
         breakdown[name] = {"forward": forward, "backward": 2 * forward}
 
-    if model.attention == "classic":
+    if model.attention in ("classic", "moba"):
         linear("attention.qkv", width, 3 * width, model.n_layer)
         linear("attention.output", width, width, model.n_layer)
+    if model.attention == "classic":
         for name in ("attention.qk", "attention.av"):
             forward = 2 * batch * time * time * width * model.n_layer
             breakdown[name] = {"forward": forward, "backward": 2 * forward}
+    elif model.attention == "moba":
+        moba_cost, routing = _moba_attention_cost(batch, time, model)
+        breakdown.update(moba_cost)
     else:
         breakdown.update(
             {
@@ -142,4 +179,13 @@ def estimate_step(config: TrainConfig) -> StepFlops:
             "hardware_instructions",
         ],
     }
-    return StepFlops(POLICY, forward, backward, forward + backward, breakdown, metadata)
+    policy = POLICY
+    if routing is not None:
+        policy = MOBA_POLICY
+        metadata.update(
+            included=["dense_matmul", "moba_routing_matmul", "moba_block_matmul"],
+            causal_convention="dense_square_within_causal_group",
+            recompute="ssiu_qk_recomputed_in_each_backward_kernel",
+            routing=routing,
+        )
+    return StepFlops(policy, forward, backward, forward + backward, breakdown, metadata)

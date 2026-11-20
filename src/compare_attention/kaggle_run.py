@@ -81,6 +81,9 @@ class KaggleArgs(BaseModel):
     wheel_dataset: str = Field(
         default="compare-attention-wheel", description="Приватный dataset с wheel проекта"
     )
+    moba_wheel: Path | None = Field(
+        default=None, description="Wheel flash_attn_turing с патчем текущего CUDA-потока"
+    )
     accelerator: str = Field(
         default="NvidiaTeslaT4", description="GPU Kaggle: NvidiaTeslaT4/NvidiaL4/NvidiaTeslaA100"
     )
@@ -102,12 +105,24 @@ class Kernel:
 
 def render_kernel(args: KaggleArgs, owner: str) -> Kernel:
     """Собрать kernel.py и kernel-metadata.json для push."""
-    wheel_glob = f"{_WHEEL_MOUNT}/**/*.whl"
+    wheel_glob = f"{_WHEEL_MOUNT}/**/compare_attention-*.whl"
     result_dir = f"{KAGGLE_WORK}/{args.slug}"
     dataset_dir = f"{KAGGLE_WORK}/kv_retrieval"
     experiment = load_experiment(args.config) if args.config is not None else None
     spec = experiment.kv if experiment is not None else args.kv
-    vocab = (experiment.model if experiment is not None else args.model).vocab_size
+    model = experiment.model if experiment is not None else args.model
+    moba_wheel_glob = None
+    if model.attention == "moba":
+        wheel = args.moba_wheel
+        if (
+            wheel is None
+            or not wheel.is_file()
+            or not wheel.name.startswith("flash_attn_turing-")
+            or wheel.suffix != ".whl"
+        ):
+            raise RuntimeError("Для MoBA укажите --moba-wheel с wheel flash_attn_turing")
+        moba_wheel_glob = f"{_WHEEL_MOUNT}/**/{glob.escape(wheel.name)}"
+    vocab = model.vocab_size
     prepare = [
         f"--vocab-size={vocab}",
         f"--input-seq-len={spec.input_seq_len}",
@@ -131,7 +146,11 @@ def render_kernel(args: KaggleArgs, owner: str) -> Kernel:
         train += _derived_flags(args.model)
         train += [f"--tracker={args.tracker}"]
     code = _KERNEL_TEMPLATE.format(
-        wheel_glob=wheel_glob, prepare=_dump(prepare), train=_dump(train), secrets=secrets_block()
+        wheel_glob=wheel_glob,
+        moba_wheel_glob=moba_wheel_glob,
+        prepare=_dump(prepare),
+        train=_dump(train),
+        secrets=secrets_block(),
     )
     metadata: dict[str, object] = {
         "id": f"{owner}/{args.slug}",
@@ -443,10 +462,13 @@ def main(argv: list[str] | None = None, run: Runner | None = None) -> int:
 
 def _run_experiment(args: KaggleArgs, owner: str, run: Runner | None) -> int:
     """Завершить один запуск и скачать результат до следующего push."""
+    kernel = render_kernel(args, owner=owner)
     staging = Path("kaggle") / args.slug
     staging.mkdir(parents=True, exist_ok=True)
     wheel = build_wheel(staging, run=run)
     stage_wheel_dataset(staging / "dataset", wheel, owner=owner, slug=args.wheel_dataset)
+    if args.moba_wheel is not None:
+        shutil.copy2(args.moba_wheel, staging / "dataset")
     prepare_env_file(Path(".env"), staging / "dataset" / "kaggle-env.env")
     stage_requirements(staging / "dataset", run=run)
     if args.config is not None:
@@ -454,7 +476,6 @@ def _run_experiment(args: KaggleArgs, owner: str, run: Runner | None) -> int:
     upload_wheel_dataset(staging / "dataset", owner=owner, slug=args.wheel_dataset, run=run)
     cleanup_wheel_artifacts(staging)
     poll_dataset_ready(f"{owner}/{args.wheel_dataset}", poll=run)
-    kernel = render_kernel(args, owner=owner)
     (staging / "kernel.py").write_text(kernel.code, encoding="utf-8")
     (staging / "kernel-metadata.json").write_text(json.dumps(kernel.metadata), encoding="utf-8")
     push_kernel(staging, accelerator=args.accelerator, timeout=args.timeout, run=run)

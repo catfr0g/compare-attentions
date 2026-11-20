@@ -42,6 +42,19 @@ uv run --locked train --data data/kv_retrieval --train-flops 1000000000000 --att
 
 Для DeltaNet длина больше 64 считается чанковым ядром и требует `bfloat16`.
 
+### Локальный эксперимент MoBA
+
+MoBA использует разрежённое внимание MoonshotAI на GPU Turing с FP16.
+[Сборка CUDA-расширения и проверка на T4](docs/moba-turing.md).
+
+```sh
+uv run --locked train --data data/kv_retrieval --train-flops 1000000000000 --attention moba --dtype float16
+```
+
+Для MoBA параметры `--moba-block-size` (64) и `--moba-top-k` (3) задают размер блока
+и число блоков на запрос, включая текущий. В YAML они называются `moba_block_size`
+и `moba_top_k` в секции `model`.
+
 ## Устройство запуска и трекинг
 
 Результаты одного запуска раскладываются так:

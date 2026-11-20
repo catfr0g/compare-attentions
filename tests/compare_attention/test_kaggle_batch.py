@@ -1,5 +1,6 @@
 """Последовательные Kaggle-запуски без сети и настоящих секретов."""
 
+import glob
 import json
 import re
 import subprocess
@@ -20,6 +21,7 @@ class FakeRunner:  # pylint: disable=too-few-public-methods
         self.commands: list[list[str]] = []
         self.pushes: list[dict[str, Any]] = []
         self.uploads: list[dict[str, Any]] = []
+        self.uploaded_wheels: list[list[str]] = []
 
     def __call__(self, command: list[str]) -> subprocess.CompletedProcess[str]:
         self.commands.append(command)
@@ -34,6 +36,7 @@ class FakeRunner:  # pylint: disable=too-few-public-methods
             Path(command[-1]).write_text("pyyaml==6.0.3\n", encoding="utf-8")
         elif action == ["kaggle", "datasets", "version"]:
             folder = Path(command[command.index("-p") + 1])
+            self.uploaded_wheels.append(sorted(path.name for path in folder.glob("*.whl")))
             self.uploads.append(
                 {
                     path.name: yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -87,6 +90,44 @@ def run_config(path: Path, runner: kaggle_run.Runner, slug: str = "batch-run") -
         ["--owner", "user", "--config", str(path), "--slug", slug, "--poll-seconds", "0"],
         run=runner,
     )
+
+
+def test_moba_launcher_stages_and_installs_the_extension(tmp_path, monkeypatch):
+    config = tmp_path / "moba.yaml"
+    config.write_text(
+        "data: local/data\nschedule: {train_flops: 12, dtype: float16}\n"
+        "model: {attention: moba, n_layer: 4, n_head: 4, n_embd: 128}\n",
+        encoding="utf-8",
+    )
+    runner = FakeRunner()
+    assert run_config(config, runner) == 5
+    assert not runner.commands
+
+    extension = tmp_path / "flash_attn_turing-0.0.0-cp313-cp313-linux_x86_64.whl"
+    extension.touch()
+    assert (
+        kaggle_run.main(
+            ["--owner", "user", "--config", str(config), "--moba-wheel", str(extension)], run=runner
+        )
+        == 0
+    )
+    project = "compare_attention-0.1.0-py3-none-any.whl"
+    assert runner.uploaded_wheels == [[project, extension.name]]
+
+    commands = []
+    monkeypatch.setattr(subprocess, "check_call", commands.append)
+    monkeypatch.setattr(
+        glob,
+        "glob",
+        lambda pattern, **_: {
+            "/kaggle/input/**/compare_attention-*.whl": [project],
+            f"/kaggle/input/**/{extension.name}": [extension.name],
+        }.get(pattern, []),
+    )
+    exec(compile(runner.pushes[0]["code"], "kernel.py", "exec"), {})
+    assert commands[0][-2:] == [project, extension.name]
+    assert commands[1][2] == "compare_attention.cli.prepare_kv_retrieval"
+    assert commands[2][2] == "compare_attention.cli.train"
 
 
 def test_directory_runs_yaml_files_in_name_order_to_separate_outputs(tmp_path: Path) -> None:

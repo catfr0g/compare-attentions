@@ -78,6 +78,31 @@ def test_json_contract_is_detached_and_records_conventions() -> None:
     assert "optimizer" in encoded["metadata"]["excluded"]
     encoded["breakdown"]["lm_head"]["forward"] = -1
     assert cost.breakdown["lm_head"]["forward"] > 0
+
+
+@pytest.mark.parametrize(
+    ("block_size", "top_k", "pairs", "gate_pairs"),
+    [(2, 2, 12, 8), (3, 2, 13, 8), (2, 1, 16, 0), (4, 3, 16, 0)],
+)
+def test_moba_cost_covers_routing_block_pairs_and_early_causal(
+    block_size, top_k, pairs, gate_pairs
+):
+    from compare_attention.train.flops import estimate_step  # pylint: disable=import-outside-toplevel
+
+    config = cost_config(attention="moba", n_embd=128, moba_block_size=block_size, moba_top_k=top_k)
+    config = config.model_copy(
+        update={"schedule": config.schedule.model_copy(update={"dtype": "float16"})}
+    )
+    cost = estimate_step(config)
+    assert cost.policy == "algorithmic_matmul_conv_moba_v1"
+    assert cost.metadata["routing"]["path"] == ("routed" if gate_pairs else "whole_sequence_causal")
+    assert cost.breakdown["attention.routing"] == {"forward": 512 * gate_pairs, "backward": 0}
+    for component in ("qk", "av"):
+        assert cost.breakdown[f"attention.{component}"] == {
+            "forward": 512 * pairs,
+            "backward": 1024 * pairs,
+        }
+    assert cost.breakdown["attention.qk_recompute"] == {"forward": 0, "backward": 1024 * pairs}
     with pytest.raises(FrozenInstanceError):
         cost.total = 0
 

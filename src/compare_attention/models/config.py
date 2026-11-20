@@ -14,7 +14,8 @@ from pydantic import (
     model_validator,
 )
 
-AttentionName = Literal["classic", "deltanet"]
+AttentionName = Literal["classic", "deltanet", "moba"]
+MOBA_HEAD_DIMS = (32, 64, 96, 128)
 _MOBA_BLOCK_SIZE = 64
 _MOBA_TOP_K = 3
 
@@ -39,7 +40,7 @@ class GPT2Config(BaseModel):
     def _serialize(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
         payload = handler(self)
         # Keep the config stored in existing checkpoints comparable on resume.
-        if info.mode == "json":
+        if info.mode == "json" and self.attention != "moba":
             if payload.get("moba_block_size") == _MOBA_BLOCK_SIZE:
                 payload.pop("moba_block_size")
             if payload.get("moba_top_k") == _MOBA_TOP_K:
@@ -50,4 +51,15 @@ class GPT2Config(BaseModel):
     def _heads_divide_width(self) -> GPT2Config:
         if self.n_embd % self.n_head:
             raise ValueError("n_embd must be divisible by n_head")
+        if self.attention == "moba":
+            if self.n_embd // self.n_head not in MOBA_HEAD_DIMS:
+                raise ValueError(f"MoBA requires head_dim in {MOBA_HEAD_DIMS}")
+            if self.dropout != 0:
+                raise ValueError("MoBA requires zero attention dropout")
         return self
+
+
+CHECKPOINT_OPTIONAL_MODEL_FIELDS = {
+    "moba_block_size",
+    "moba_top_k",
+}

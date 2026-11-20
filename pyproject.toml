@@ -58,7 +58,6 @@ line-length = 100
 extend-exclude = [
     "src/compare_attention/data/sorting_source",
     "src/compare_attention/data/tracking_source",
-    "src/compare_attention/models/_moba_moonshot.py", # Temporary until the Turing adaptation.
 ]
 
 [tool.ruff.lint]
