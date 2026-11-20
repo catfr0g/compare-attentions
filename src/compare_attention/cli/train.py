@@ -103,12 +103,18 @@ def _config_from_argv(argv: list[str] | None) -> Path | None:
     return None
 
 
-def _derived_flags(spec: BaseModel) -> list[str]:
-    """Pydantic-спецификация в плоский список --flag=value (bool --flag/--no-flag)."""
+def _derived_flags(spec: BaseModel, *, skip: frozenset[str] = frozenset()) -> list[str]:
+    """Преобразовать поля в аргументы tyro, включая пары LongNet."""
     flags: list[str] = []
-    for name, _field in spec.model_fields.items():
-        value = getattr(spec, name)
+    for name in type(spec).model_fields:
         rendered = name.replace("_", "-")
+        if rendered in skip:
+            continue
+        value = getattr(spec, name)
+        if name == "longnet_scales":
+            if value:
+                flags.extend([f"--{rendered}", *(str(item) for pair in value for item in pair)])
+            continue
         if isinstance(value, enum.Enum):
             flags.append(f"--{rendered}={value.name}")
             continue
@@ -120,7 +126,7 @@ def _derived_flags(spec: BaseModel) -> list[str]:
 
 
 def _flag_of(token: str) -> str:
-    flag = token[2:].split("=")[0]
+    flag = token[2:].split("=")[0].replace("_", "-")
     if flag.startswith("no-"):
         flag = flag[3:]
     return flag
@@ -130,11 +136,6 @@ def _merge_yaml_into_argv(argv: list[str] | None, defaults: TrainArgs) -> list[s
     """YAML-значения разворачиваются в флаги и подклеиваются к не заданным явно."""
     tokens = [f"--data={defaults.data}"] if defaults.data else []
     tokens += [f"--dataset-task={defaults.dataset_task}"]
-    tokens += _derived_flags(defaults.schedule)
-    tokens += _derived_flags(defaults.optim)
-    tokens += _derived_flags(defaults.model)
-    if defaults.kv is not None:
-        tokens += _derived_flags(defaults.kv)
     if defaults.tracker:
         tokens += [f"--tracker={defaults.tracker}"]
     if defaults.hf_repo:
@@ -145,8 +146,11 @@ def _merge_yaml_into_argv(argv: list[str] | None, defaults: TrainArgs) -> list[s
         tokens += [f"--resume-from={defaults.resume_from}"]
     if defaults.distributed:
         tokens += ["--distributed"]
-    present = {_flag_of(item) for item in (argv or []) if item.startswith("--")}
-    return list(argv or []) + [token for token in tokens if _flag_of(token) not in present]
+    present = frozenset(_flag_of(item) for item in (argv or []) if item.startswith("--"))
+    merged = list(argv or []) + [token for token in tokens if _flag_of(token) not in present]
+    for spec in (defaults.schedule, defaults.optim, defaults.model, defaults.kv):
+        merged.extend(_derived_flags(spec, skip=present))
+    return merged
 
 
 def parse_train_args(argv: list[str] | None = None) -> TrainArgs:

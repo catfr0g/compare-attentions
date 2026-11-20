@@ -77,6 +77,18 @@ def _validate(config: TrainConfig) -> None:
         raise ValueError("deltanet sequences longer than 64 require bfloat16 or float16")
 
 
+def _longnet_group_squares(model: GPT2Config, time: int) -> int:
+    squares = 0
+    for segment, stride in model.longnet_scales:
+        full, tail = divmod(time, segment)
+        for head in range(model.n_head):
+            offset = head % stride
+            length = (segment + stride - 1 - offset) // stride
+            tail_length = (tail + stride - 1 - offset) // stride
+            squares += full * length**2 + tail_length**2
+    return squares
+
+
 def estimate_step(config: TrainConfig) -> StepFlops:
     """Count each dense operator and its input/weight gradients separately."""
     _validate(config)
@@ -90,11 +102,17 @@ def estimate_step(config: TrainConfig) -> StepFlops:
         # Both floating-point input and weight require gradients at these sites.
         breakdown[name] = {"forward": forward, "backward": 2 * forward}
 
-    if model.attention == "classic":
+    is_delta = model.attention == "deltanet"
+    if not is_delta:
         linear("attention.qkv", width, 3 * width, model.n_layer)
         linear("attention.output", width, width, model.n_layer)
+        group_squares = (
+            _longnet_group_squares(model, time)
+            if model.attention == "longnet"
+            else model.n_head * time**2
+        )
         for name in ("attention.qk", "attention.av"):
-            forward = 2 * batch * time * time * width * model.n_layer
+            forward = 2 * batch * (width // model.n_head) * model.n_layer * group_squares
             breakdown[name] = {"forward": forward, "backward": 2 * forward}
     else:
         breakdown.update(
@@ -121,16 +139,14 @@ def estimate_step(config: TrainConfig) -> StepFlops:
         "attention": model.attention,
         "architecture": "repository_gpt2_v1",
         "included": (
-            ["dense_matmul"]
-            if model.attention == "classic"
-            else ["dense_matmul", "convolution", "delta_core_contractions"]
+            ["dense_matmul", "convolution", "delta_core_contractions"]
+            if is_delta
+            else ["dense_matmul"]
         ),
         "mac_flops": 2,
-        "causal_convention": (
-            "dense_square" if model.attention == "classic" else "fla_causal_recurrence_or_chunk64"
-        ),
+        "causal_convention": ("fla_causal_recurrence_or_chunk64" if is_delta else "dense_square"),
         "padding_convention": "logical_tokens_no_kernel_padding",
-        "recompute": ("none" if model.attention == "classic" else "fla_default_backward_recompute"),
+        "recompute": "fla_default_backward_recompute" if is_delta else "none",
         "excluded": [
             "optimizer",
             "non_contraction_elementwise",
@@ -142,4 +158,10 @@ def estimate_step(config: TrainConfig) -> StepFlops:
             "hardware_instructions",
         ],
     }
+    if model.attention == "longnet":
+        metadata.update(
+            longnet_scales=[list(scale) for scale in model.longnet_scales],
+            longnet_group_length_squared_sum=group_squares,
+            longnet_matmul_forward_formula="2 * batch_size * head_dim * num_layers * sum(g^2)",
+        )
     return StepFlops(POLICY, forward, backward, forward + backward, breakdown, metadata)

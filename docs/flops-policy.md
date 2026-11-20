@@ -47,16 +47,16 @@ estimate_step(config: TrainConfig) -> StepFlops
 
 - `schema_version`: `1`;
 - `architecture`: `repository_gpt2_v1`;
-- `attention`: `classic` или `deltanet`;
+- `attention`: `classic`, `deltanet` или `longnet`;
 - `shape`: целые `batch_size`, `sequence_length`, `hidden_size`, `num_heads`,
   `num_layers`, `vocab_size`;
 - `mac_flops`: `2`;
-- `included`: для classic `["dense_matmul"]`; для DeltaNet
+- `included`: для Classic и LongNet `["dense_matmul"]`; для DeltaNet
   `["dense_matmul", "convolution", "delta_core_contractions"]`;
-- `causal_convention`: для classic `dense_square`; для DeltaNet
+- `causal_convention`: для Classic и LongNet `dense_square`; для DeltaNet
   `fla_causal_recurrence_or_chunk64`;
 - `padding_convention`: `logical_tokens_no_kernel_padding`;
-- `recompute`: для classic `none`; для DeltaNet `fla_default_backward_recompute`;
+- `recompute`: для Classic и LongNet `none`; для DeltaNet `fla_default_backward_recompute`;
 - `excluded`: `optimizer`, `non_contraction_elementwise`,
   `non_contraction_reductions`, `embedding_gather_scatter`, `loss`, `validation`,
   `kernel_padding`, `hardware_instructions`.
@@ -120,7 +120,7 @@ GELU/SiLU/sigmoid, softmax, LayerNorm/RMSNorm/L2Norm, scaling/gating, dropout,
 cross-entropy, clipping, optimizer/AdamW/weight decay, zero_grad,
 gradient accumulation additions, gather/scatter embeddings, перемещения
 памяти, инициализация, компиляция и validation. Эти исключения одинаковы для
-обеих архитектур. Embedding lookup не является dense GEMM; градиента по целым
+всех поддерживаемых механизмов внимания. Embedding lookup не является dense GEMM; градиента по целым
 индексам нет. Scatter-add в embedding weights не считается отдельным matmul.
 
 ## Classic: формулы прямого и обратного проходов
@@ -146,6 +146,24 @@ forward` **для этих операторов**, а не универсаль�
 Для DeltaNet нельзя умножать общую сумму forward на 3. Backward берётся из
 отдельных компонентов `delta_attention_cost`, включая предусмотренный
 recompute свёрток, WY и состояния.
+
+## LongNet
+
+LongNet использует те же проекции и имена компонентов, что и Classic.
+На масштабе `(w, r)` в каждом сегменте длиной до `w` голова `h` выбирает
+позиции со смещением `h % r` и шагом `r`. Обозначим через `g` число токенов
+в такой группе. Сумма `Σ g²` идёт по масштабам, головам и сегментам, включая
+фактические размеры неполного последнего сегмента. Пустая группа даёт 0.
+
+Для каждого из `attention.qk` и `attention.av` прямой проход стоит
+`2 B (D/H) L Σ g²`, обратный — удвоенную стоимость прямого. Плотный квадрат
+считается для каждой группы. Softmax, нормализация и взвешивание масштабов
+исключены по общему соглашению об elementwise и reduction операциях.
+
+Для LongNet в metadata записываются `longnet_scales`,
+`longnet_group_length_squared_sum` и `longnet_matmul_forward_formula`.
+При `T=512`, четырёх головах и масштабах `(64, 1), (256, 2), (512, 4)`
+две attention matmul стоят 31,25% от соответствующих matmul Classic.
 
 ## Causal и padding
 

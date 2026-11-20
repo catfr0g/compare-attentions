@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from compare_attention.models.config import GPT2Config
+from compare_attention.models.config import CHECKPOINT_MODEL_FIELDS, GPT2Config
 from compare_attention.models.gpt2 import GPT2
 from compare_attention.train.compiler import compiler_metadata
 from compare_attention.train.config import TrainConfig
@@ -39,7 +39,7 @@ def verify_fp16_checkpoint(directory: Path, identity: dict[str, Any]) -> str:
     load_state_dict can silently cast or overwrite conflicting tied aliases.
     """
     raw_config = identity.get("config", {}).get("model", {})
-    if not isinstance(raw_config, dict) or not GPT2Config.model_fields.keys() <= raw_config.keys():
+    if not isinstance(raw_config, dict) or not CHECKPOINT_MODEL_FIELDS <= raw_config.keys():
         raise ValueError("FP16 checkpoint requires complete model configuration")
     config = GPT2Config.model_validate(raw_config)
     state = torch.load(directory / "model.pt", map_location="cpu", weights_only=True)
