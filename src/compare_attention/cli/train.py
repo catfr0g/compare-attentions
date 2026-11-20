@@ -111,6 +111,8 @@ def _derived_flags(spec: BaseModel, *, skip: frozenset[str] = frozenset()) -> li
         if rendered in skip:
             continue
         value = getattr(spec, name)
+        if value is None:
+            continue
         if name == "longnet_scales":
             if value:
                 flags.extend([f"--{rendered}", *(str(item) for pair in value for item in pair)])

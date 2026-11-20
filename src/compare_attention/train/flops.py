@@ -69,7 +69,7 @@ def _validate(config: TrainConfig) -> None:
         raise ValueError("block_size must cover the dataset sequence")
     if schedule.batch_size > dataset.n_train:
         raise ValueError("batch_size must not exceed the training split")
-    if model.longnet_backend == "torchscale" and schedule.dtype != "float16":
+    if model.attention == "longnet" and schedule.dtype != "float16":
         raise ValueError("TorchScale LongNet training requires dtype float16")
     if (
         model.attention == "deltanet"

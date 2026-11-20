@@ -44,9 +44,8 @@ uv run --locked train --data data/kv_retrieval --train-flops 1000000000000 --att
 
 ### LongNet на Tesla T4
 
-Для `attention: longnet` задайте `longnet_scales` и выберите
-`longnet_backend: torchscale` для FP16 через xFormers CUTLASS. Исходный
-PyTorch-бэкенд используется по умолчанию.
+Для `attention: longnet` задайте `longnet_scales`. LongNet использует раскладку
+TorchScale и каузальное ядро xFormers CUTLASS. Требуются CUDA и FP16.
 [Окружение, проверка и бенчмарк LongNet](docs/longnet-torchscale.md).
 
 ## Устройство запуска и трекинг

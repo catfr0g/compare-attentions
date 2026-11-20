@@ -176,6 +176,6 @@ class TrainConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_attention_dtype(self) -> TrainConfig:
-        if self.model.longnet_backend == "torchscale" and self.schedule.dtype != "float16":
+        if self.model.attention == "longnet" and self.schedule.dtype != "float16":
             raise ValueError("TorchScale LongNet training requires dtype float16")
         return self

@@ -5,11 +5,9 @@ import gc
 import json
 import statistics
 import time
-from contextlib import nullcontext
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
-from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -18,21 +16,13 @@ from torch.nn import functional as F
 
 from compare_attention.data.config import IGNORE_INDEX, KVRetrievalConfig
 from compare_attention.data.sampling import gap_probabilities, generate_split
-from compare_attention.models import _longnet_torchscale
-from compare_attention.models._longnet_cutlass import cutlass_attention
 from compare_attention.models.attention import build_attention
 from compare_attention.models.config import GPT2Config
 from compare_attention.models.gpt2 import GPT2
-from compare_attention.models.longnet import _group_indices
 from compare_attention.train.compiler import compilation_phase, compile_model
 from compare_attention.train.precision import Precision
 
 EXPERIMENT = Path("experiments/fp16_k8_small/full/longnet/seed_42.yaml")
-VARIANTS = (
-    ("torch", False),
-    ("torchscale", False),
-    ("torch", True),
-)
 
 
 def _measure(step, warmup, steps, tokens):
@@ -89,30 +79,6 @@ def _batches(experiment, count):
     )
 
 
-def _indexed_scale(q, k, v, segment, stride):
-    """Measure the same CUTLASS kernels with the baseline's grouped indexing."""
-    batch, heads, time, dim = q.shape
-    output = q.new_zeros(batch, heads * time, dim)
-    lse = q.new_full((batch, heads * time), -torch.inf, dtype=torch.float32)
-    for head_index, positions in _group_indices(time, heads, segment, stride, q.device):
-        selected, segments, length = positions.shape
-        packed = tuple(
-            x[:, head_index, positions]
-            .permute(0, 2, 3, 1, 4)
-            .reshape(batch * segments, length, selected, dim)
-            .contiguous()
-            for x in (q, k, v)
-        )
-        attended, normalizers = cutlass_attention(*packed)
-        attended = attended.reshape(batch, segments, length, selected, dim).permute(0, 3, 1, 2, 4)
-        indices = (head_index * time + positions).reshape(-1)
-        output = output.index_copy(1, indices, attended.reshape(batch, indices.numel(), dim))
-        normalizers = normalizers[..., :length].reshape(batch, segments, selected, length)
-        normalizers = normalizers.transpose(1, 2).reshape(batch, indices.numel())
-        lse = lse.index_copy(1, indices, normalizers)
-    return output.reshape_as(q), lse.reshape(batch, heads, time)
-
-
 def _profile_layout(module, x, upstream):
     # Profile separately from the timings, with the CUDA allocator already warmed up.
     with torch.profiler.profile(
@@ -124,17 +90,11 @@ def _profile_layout(module, x, upstream):
 
 
 def _run(experiment, weights, data, synthetic, args, variant, compiled, scope):
-    backend, detach = variant
-    indexed = backend == "cutlass_indexed"
-    backend = "torchscale" if indexed else backend
     config = dict(experiment["model"])
-    if backend == "classic":
+    if variant == "classic":
         config["attention"] = "classic"
         config.pop("longnet_scales")
         config.pop("longnet_backend", None)
-        config.pop("longnet_detach_scale_weights", None)
-    else:
-        config.update(longnet_backend=backend, longnet_detach_scale_weights=detach)
     model_config = GPT2Config.model_validate(config)
     compiler = {}
     precision = None
@@ -166,22 +126,11 @@ def _run(experiment, weights, data, synthetic, args, variant, compiled, scope):
         runner = compile_model(module, compiled, compiler)
         step = partial(_training_step, runner, optimizer, precision, data)
 
-    layout = (
-        patch.object(_longnet_torchscale, "attend_scale", _indexed_scale)
-        if indexed
-        else nullcontext()
-    )
-    with layout:
-        timings = _measure(step, args.warmup, args.steps, data[0][0].numel())
-        if args.profile and scope == "attention" and backend == "torchscale" and not compiled:
-            profile = _profile_layout(module, *synthetic)
-        else:
-            profile = None
+    timings = _measure(step, args.warmup, args.steps, data[0][0].numel())
     row = dict(
         timings,
         scope=scope,
-        backend=variant[0],
-        detach_scale_weights=(detach or backend == "torchscale"),
+        backend=variant,
         compiled=compiled,
         compiler=compiler,
     )
@@ -194,8 +143,8 @@ def _run(experiment, weights, data, synthetic, args, variant, compiled, scope):
         ):
             raise RuntimeError("A training optimizer step was skipped")
         row["optimizer_steps"] = precision.optimizer_steps
-    if profile is not None:
-        row["layout_profile"] = profile
+    if args.profile and scope == "attention" and variant == "torchscale" and not compiled:
+        row["layout_profile"] = _profile_layout(module, *synthetic)
     synthetic[0].grad = None
     return row
 
@@ -208,9 +157,7 @@ def main():
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--profile", action="store_true")
-    comparisons = parser.add_mutually_exclusive_group()
-    comparisons.add_argument("--compare-indexed-layout", action="store_true")
-    comparisons.add_argument(
+    parser.add_argument(
         "--classic-vs-torchscale",
         action="store_true",
         help="compare dense ClassicAttention and TorchScale using the same run",
@@ -248,11 +195,7 @@ def main():
         "rows": [],
     }
     print(json.dumps(report["runtime"]), flush=True)
-    variants = VARIANTS
-    if args.classic_vs_torchscale:
-        variants = (("classic", False), ("torchscale", False))
-    elif args.compare_indexed_layout:
-        variants = (*variants, ("cutlass_indexed", False))
+    variants = ("classic", "torchscale") if args.classic_vs_torchscale else ("torchscale",)
     for scope in ("attention", "training"):
         for compiled in (False, True):
             for repeat in range(args.repeats):

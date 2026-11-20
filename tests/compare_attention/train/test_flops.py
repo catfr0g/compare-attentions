@@ -282,13 +282,16 @@ def test_longnet_cost_matches_independent_group_enumeration(time, scales, heads)
     config = cost_config(
         attention="longnet",
         longnet_scales=scales,
-        n_embd=3 * heads,
+        n_embd=32 * heads,
         n_head=heads,
         block_size=time,
         vocab_size=vocab,
     )
     config = config.model_copy(
-        update={"dataset": KVRetrievalConfig(vocab_size=vocab, input_seq_len=time, num_kv_pairs=1)}
+        update={
+            "dataset": KVRetrievalConfig(vocab_size=vocab, input_seq_len=time, num_kv_pairs=1),
+            "schedule": config.schedule.model_copy(update={"dtype": "float16"}),
+        }
     )
     sizes = [
         len(range(start + head % stride, min(start + segment, time), stride))
@@ -298,7 +301,7 @@ def test_longnet_cost_matches_independent_group_enumeration(time, scales, heads)
     ]
     squares = sum(size**2 for size in sizes)
     cost = estimate_step(config)
-    forward = 2 * config.schedule.batch_size * 3 * config.model.n_layer * squares
+    forward = 2 * config.schedule.batch_size * 32 * config.model.n_layer * squares
     for name in ("attention.qk", "attention.av"):
         assert cost.breakdown[name] == {"forward": forward, "backward": 2 * forward}
     assert cost.metadata["longnet_scales"] == [list(scale) for scale in scales]
@@ -306,3 +309,7 @@ def test_longnet_cost_matches_independent_group_enumeration(time, scales, heads)
     assert cost.to_dict() == json.loads(json.dumps(cost.to_dict()))
     if time == 512:
         assert squares == heads * time**2 * 0.3125
+
+    fp32 = config.schedule.model_copy(update={"dtype": "float32"})
+    with pytest.raises(ValueError, match="requires dtype float16"):
+        estimate_step(config.model_copy(update={"schedule": fp32}))

@@ -42,7 +42,7 @@ def verify_fp16_checkpoint(directory: Path, identity: dict[str, Any]) -> str:
     required = GPT2Config.model_fields.keys() - CHECKPOINT_OPTIONAL_MODEL_FIELDS
     if not isinstance(raw_config, dict) or not required <= raw_config.keys():
         raise ValueError("FP16 checkpoint requires complete model configuration")
-    config = GPT2Config.model_validate(raw_config)
+    config = GPT2Config.from_checkpoint(raw_config)
     state = torch.load(directory / "model.pt", map_location="cpu", weights_only=True)
     if not isinstance(state, dict) or not state:
         raise ValueError("FP16 checkpoint requires a nonempty state dict")
