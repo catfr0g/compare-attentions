@@ -20,9 +20,10 @@ from compare_attention.data.config import IGNORE_INDEX, KVRetrievalConfig
 from compare_attention.data.sampling import gap_probabilities, generate_split
 from compare_attention.models import _longnet_torchscale
 from compare_attention.models._longnet_cutlass import cutlass_attention
+from compare_attention.models.attention import build_attention
 from compare_attention.models.config import GPT2Config
 from compare_attention.models.gpt2 import GPT2
-from compare_attention.models.longnet import LongNetAttention, _group_indices
+from compare_attention.models.longnet import _group_indices
 from compare_attention.train.compiler import compilation_phase, compile_model
 from compare_attention.train.precision import Precision
 
@@ -126,12 +127,19 @@ def _run(experiment, weights, data, synthetic, args, variant, compiled, scope):
     backend, detach = variant
     indexed = backend == "cutlass_indexed"
     backend = "torchscale" if indexed else backend
-    config = dict(experiment["model"], longnet_backend=backend, longnet_detach_scale_weights=detach)
+    config = dict(experiment["model"])
+    if backend == "classic":
+        config["attention"] = "classic"
+        config.pop("longnet_scales")
+        config.pop("longnet_backend", None)
+        config.pop("longnet_detach_scale_weights", None)
+    else:
+        config.update(longnet_backend=backend, longnet_detach_scale_weights=detach)
     model_config = GPT2Config.model_validate(config)
     compiler = {}
     precision = None
     if scope == "attention":
-        module = LongNetAttention(model_config).cuda()
+        module = build_attention(model_config).cuda()
         module.load_state_dict(
             {
                 key.removeprefix("blocks.0.attn."): value
@@ -200,7 +208,13 @@ def main():
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--profile", action="store_true")
-    parser.add_argument("--compare-indexed-layout", action="store_true")
+    comparisons = parser.add_mutually_exclusive_group()
+    comparisons.add_argument("--compare-indexed-layout", action="store_true")
+    comparisons.add_argument(
+        "--classic-vs-torchscale",
+        action="store_true",
+        help="compare dense ClassicAttention and TorchScale using the same run",
+    )
     args = parser.parse_args()
     if min(args.warmup, args.steps, args.repeats) < 1:
         parser.error("warmup, steps and repeats must be positive")
@@ -235,7 +249,9 @@ def main():
     }
     print(json.dumps(report["runtime"]), flush=True)
     variants = VARIANTS
-    if args.compare_indexed_layout:
+    if args.classic_vs_torchscale:
+        variants = (("classic", False), ("torchscale", False))
+    elif args.compare_indexed_layout:
         variants = (*variants, ("cutlass_indexed", False))
     for scope in ("attention", "training"):
         for compiled in (False, True):

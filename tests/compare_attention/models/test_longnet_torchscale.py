@@ -2,7 +2,11 @@ import pytest
 import torch
 
 from compare_attention.models import _longnet_torchscale
-from compare_attention.models._longnet_cutlass import cutlass_attention
+from compare_attention.models._longnet_cutlass import (
+    _cutlass_backward,
+    _cutlass_forward,
+    cutlass_attention,
+)
 from compare_attention.models.config import GPT2Config
 from compare_attention.models.longnet import LongNetAttention
 
@@ -110,4 +114,39 @@ def test_torchscale_matches_detached_pytorch_and_is_causal(t4):
         torch.autograd.grad(expected, (ref_x, *reference.parameters()), grad),
         strict=True,
     ):
+        torch.testing.assert_close(value, ref, atol=0.03, rtol=0.01)
+
+
+def test_cutlass_operator_contract_with_padded_lse(t4):
+    tensors = tuple(
+        torch.randn(2, 65, 4, 32, device=t4, dtype=torch.float16).requires_grad_() for _ in range(3)
+    )
+    torch.library.opcheck(_cutlass_forward, tensors)
+    with torch.no_grad():
+        output, lse = cutlass_attention(*tensors)
+        args = (torch.randn_like(output), output, lse, *(tensor.detach() for tensor in tensors))
+    torch.library.opcheck(_cutlass_backward, args)
+
+
+def test_torchscale_block_fullgraph_training(t4):
+    torch.manual_seed(42)
+    config = GPT2Config(
+        attention="longnet",
+        longnet_backend="torchscale",
+        longnet_scales=((64, 1), (256, 2), (512, 4)),
+        n_head=4,
+        n_embd=128,
+    )
+    eager = LongNetAttention(config).to(t4)
+    compiled = torch.compile(eager, fullgraph=True, backend="inductor")
+    x = torch.randn(2, 267, 128, device=t4, requires_grad=True)
+    compiled_x = x.detach().requires_grad_()
+    with torch.autocast("cuda", dtype=torch.float16):
+        expected = eager(x)
+        actual = compiled(compiled_x)
+    torch.testing.assert_close(actual, expected, atol=0.003, rtol=0.003)
+    grad = torch.randn_like(actual)
+    expected_grads = torch.autograd.grad(expected, (x, *eager.parameters()), grad)
+    actual_grads = torch.autograd.grad(actual, (compiled_x, *eager.parameters()), grad)
+    for value, ref in zip(actual_grads, expected_grads, strict=True):
         torch.testing.assert_close(value, ref, atol=0.03, rtol=0.01)
