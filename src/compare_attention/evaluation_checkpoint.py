@@ -6,17 +6,16 @@ from pathlib import Path
 import torch
 import yaml
 
-from compare_attention.models.config import CHECKPOINT_MODEL_FIELDS, GPT2Config
+from compare_attention.models.config import CHECKPOINT_OPTIONAL_MODEL_FIELDS, GPT2Config
 from compare_attention.models.gpt2 import GPT2
 from compare_attention.train.checkpoint import _validate_model, load_checkpoint
 from compare_attention.train.identity import parameter_fingerprint
 
 
 def _model_config(mapping):
-    if (
-        not isinstance(mapping, dict)
-        or not CHECKPOINT_MODEL_FIELDS <= mapping.keys() <= GPT2Config.model_fields.keys()
-    ):
+    fields = set(GPT2Config.model_fields)
+    required = fields - CHECKPOINT_OPTIONAL_MODEL_FIELDS
+    if not isinstance(mapping, dict) or not required <= mapping.keys() <= fields:
         raise ValueError("complete checkpoint model config is required")
     return GPT2Config.model_validate(mapping)
 

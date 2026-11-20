@@ -35,6 +35,8 @@ def evaluate_model(
     """Aggregate NLL and accuracy by supervised tokens, including the tail batch."""
     if device not in {"cpu", "cuda"} or dtype not in {"float32", "float16", "bfloat16"}:
         raise ValueError("unsupported device/dtype")
+    if model.config.longnet_backend == "torchscale" and (device, dtype) != ("cuda", "float16"):
+        raise ValueError("TorchScale LongNet evaluation requires CUDA and float16")
     if device == "cpu" and (dtype != "float32" or model.config.attention == "deltanet"):
         raise ValueError("CPU supports classic float32 evaluation only; DeltaNet requires CUDA")
     if device == "cuda" and not torch.cuda.is_available():

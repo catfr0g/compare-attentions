@@ -8,10 +8,13 @@ import torch
 from torch.nn import functional as F
 
 from compare_attention.cli.train import parse_train_args
+from compare_attention.data.config import KVRetrievalConfig
 from compare_attention.evaluation_checkpoint import load_evaluation_model
 from compare_attention.models.attention import build_attention
 from compare_attention.models.config import GPT2Config
 from compare_attention.models.gpt2 import GPT2
+from compare_attention.train.config import Schedule, TrainConfig
+from compare_attention.train.flops import estimate_step
 from compare_attention.train.identity import parameter_fingerprint, verify_fp16_checkpoint
 
 SCALES = ((3, 1), (5, 3), (7, 4), (5, 3))
@@ -131,3 +134,43 @@ def test_checkpoint_compatibility(tmp_path, attention):
     restored, _ = load_evaluation_model(checkpoint)
     assert restored.config == config
     torch.testing.assert_close(restored.eval()(x), model(x), atol=0, rtol=0)
+
+
+def test_torchscale_is_selectable_from_cli_and_checkpoint_config():
+    args = parse_train_args(["--config", str(EXPERIMENT), "--longnet-backend", "torchscale"])
+    assert args.model.longnet_backend == "torchscale"
+    rebuilt = GPT2Config.model_validate_json(args.model.model_dump_json())
+    assert rebuilt == args.model
+    assert GPT2(rebuilt).blocks[0].attn.detach_scale_weights
+
+
+def test_longnet_backends_share_cost_for_incomplete_groups():
+    model = GPT2Config(
+        vocab_size=17,
+        block_size=4,
+        n_embd=64,
+        n_head=2,
+        n_layer=1,
+        attention="longnet",
+        longnet_scales=((3, 1), (3, 2)),
+    )
+    config = TrainConfig.model_construct(
+        data=Path("unused"),
+        model=model,
+        dataset=KVRetrievalConfig(vocab_size=17, input_seq_len=4, num_kv_pairs=1),
+        schedule=Schedule(train_flops=1, batch_size=2, compile=False, dtype="float16"),
+    )
+    # Stride 1 contributes 2*(3²+1²). Stride 2 contributes 2²+1²+1²+0².
+    ref = estimate_step(config)
+    assert ref.metadata["longnet_group_length_squared_sum"] == 26
+    assert (
+        ref.breakdown["attention.qk"]
+        == ref.breakdown["attention.av"]
+        == {
+            "forward": 3328,
+            "backward": 6656,
+        }
+    )
+    for variant in ({"longnet_backend": "torchscale"}, {"longnet_detach_scale_weights": True}):
+        model = config.model.model_copy(update=variant)
+        assert estimate_step(config.model_copy(update={"model": model})) == ref

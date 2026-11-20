@@ -12,6 +12,7 @@ from pydantic import (
 )
 
 AttentionName = Literal["classic", "deltanet", "longnet"]
+_LongNetBackend = Literal["torch", "torchscale"]
 _PositiveInt = Annotated[int, Field(strict=True, ge=1)]
 
 
@@ -28,10 +29,13 @@ class GPT2Config(BaseModel):
     dropout: float = Field(default=0.0, ge=0.0, le=1.0)
     bias: bool = True
     attention: AttentionName = "classic"
-    # Omit the unused field from existing Classic/DeltaNet checkpoint identities.
     longnet_scales: tuple[tuple[_PositiveInt, _PositiveInt], ...] = Field(
         default=(), exclude_if=lambda scales: not scales
     )
+    longnet_backend: _LongNetBackend = Field(
+        default="torch", exclude_if=lambda backend: backend == "torch"
+    )
+    longnet_detach_scale_weights: bool = Field(default=False, exclude_if=lambda detach: not detach)
 
     @model_validator(mode="after")
     def _heads_divide_width(self) -> GPT2Config:
@@ -40,15 +44,25 @@ class GPT2Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _validate_longnet_scales(self) -> GPT2Config:
-        if self.attention == "longnet":
-            if any(stride > segment for segment, stride in self.longnet_scales):
-                raise ValueError("longnet_scales require stride <= segment length")
-            if not any(stride == 1 for _, stride in self.longnet_scales):
-                raise ValueError("longnet_scales require at least one scale with stride 1")
-        elif self.longnet_scales:
-            raise ValueError("longnet_scales require attention='longnet'")
+    def _validate_longnet(self) -> GPT2Config:
+        if self.attention != "longnet":
+            if self.longnet_scales or self.longnet_backend != "torch":
+                raise ValueError("longnet_scales and longnet_backend require attention='longnet'")
+            if self.longnet_detach_scale_weights:
+                raise ValueError("longnet_detach_scale_weights requires attention='longnet'")
+            return self
+        if any(stride > segment for segment, stride in self.longnet_scales):
+            raise ValueError("longnet_scales require stride <= segment length")
+        if not any(stride == 1 for _, stride in self.longnet_scales):
+            raise ValueError("longnet_scales require at least one scale with stride 1")
+        if self.longnet_backend == "torchscale":
+            if self.n_embd // self.n_head != 32 or self.dropout != 0:
+                raise ValueError("TorchScale LongNet requires head_dim 32 and zero dropout")
         return self
 
 
-CHECKPOINT_MODEL_FIELDS = GPT2Config.model_fields.keys() - {"longnet_scales"}
+CHECKPOINT_OPTIONAL_MODEL_FIELDS = {
+    "longnet_scales",
+    "longnet_backend",
+    "longnet_detach_scale_weights",
+}

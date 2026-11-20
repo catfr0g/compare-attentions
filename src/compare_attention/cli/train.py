@@ -104,7 +104,7 @@ def _config_from_argv(argv: list[str] | None) -> Path | None:
 
 
 def _derived_flags(spec: BaseModel, *, skip: frozenset[str] = frozenset()) -> list[str]:
-    """Преобразовать поля в аргументы tyro, включая пары LongNet."""
+    """Pydantic-спецификация в плоский список --flag=value (bool --flag/--no-flag)."""
     flags: list[str] = []
     for name in type(spec).model_fields:
         rendered = name.replace("_", "-")
@@ -149,7 +149,8 @@ def _merge_yaml_into_argv(argv: list[str] | None, defaults: TrainArgs) -> list[s
     present = frozenset(_flag_of(item) for item in (argv or []) if item.startswith("--"))
     merged = list(argv or []) + [token for token in tokens if _flag_of(token) not in present]
     for spec in (defaults.schedule, defaults.optim, defaults.model, defaults.kv):
-        merged.extend(_derived_flags(spec, skip=present))
+        if spec is not None:
+            merged.extend(_derived_flags(spec, skip=present))
     return merged
 
 

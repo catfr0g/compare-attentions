@@ -69,6 +69,8 @@ def _validate(config: TrainConfig) -> None:
         raise ValueError("block_size must cover the dataset sequence")
     if schedule.batch_size > dataset.n_train:
         raise ValueError("batch_size must not exceed the training split")
+    if model.longnet_backend == "torchscale" and schedule.dtype != "float16":
+        raise ValueError("TorchScale LongNet training requires dtype float16")
     if (
         model.attention == "deltanet"
         and dataset.input_seq_len > DELTA_CHUNKED_ABOVE
@@ -102,10 +104,10 @@ def estimate_step(config: TrainConfig) -> StepFlops:
         # Both floating-point input and weight require gradients at these sites.
         breakdown[name] = {"forward": forward, "backward": 2 * forward}
 
-    is_delta = model.attention == "deltanet"
-    if not is_delta:
+    if model.attention in ("classic", "longnet"):
         linear("attention.qkv", width, 3 * width, model.n_layer)
         linear("attention.output", width, width, model.n_layer)
+    if model.attention in ("classic", "longnet"):
         group_squares = (
             _longnet_group_squares(model, time)
             if model.attention == "longnet"
@@ -139,14 +141,16 @@ def estimate_step(config: TrainConfig) -> StepFlops:
         "attention": model.attention,
         "architecture": "repository_gpt2_v1",
         "included": (
-            ["dense_matmul", "convolution", "delta_core_contractions"]
-            if is_delta
-            else ["dense_matmul"]
+            ["dense_matmul"]
+            if model.attention == "classic"
+            else ["dense_matmul", "convolution", "delta_core_contractions"]
         ),
         "mac_flops": 2,
-        "causal_convention": ("fla_causal_recurrence_or_chunk64" if is_delta else "dense_square"),
+        "causal_convention": (
+            "dense_square" if model.attention == "classic" else "fla_causal_recurrence_or_chunk64"
+        ),
         "padding_convention": "logical_tokens_no_kernel_padding",
-        "recompute": "fla_default_backward_recompute" if is_delta else "none",
+        "recompute": ("none" if model.attention == "classic" else "fla_default_backward_recompute"),
         "excluded": [
             "optimizer",
             "non_contraction_elementwise",
@@ -160,6 +164,9 @@ def estimate_step(config: TrainConfig) -> StepFlops:
     }
     if model.attention == "longnet":
         metadata.update(
+            included=["dense_matmul"],
+            causal_convention="dense_square",
+            recompute="none",
             longnet_scales=[list(scale) for scale in model.longnet_scales],
             longnet_group_length_squared_sum=group_squares,
             longnet_matmul_forward_formula="2 * batch_size * head_dim * num_layers * sum(g^2)",

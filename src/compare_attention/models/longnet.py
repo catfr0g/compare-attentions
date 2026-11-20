@@ -1,4 +1,4 @@
-"""Causal, grouped LongNet attention with differentiable scale weights."""
+"""Causal LongNet attention with shared GPT-2 projections."""
 
 from collections.abc import Iterator
 
@@ -6,6 +6,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from compare_attention.models import _longnet_torchscale
 from compare_attention.models.config import GPT2Config
 
 
@@ -34,6 +35,10 @@ class LongNetAttention(nn.Module):
     def __init__(self, config: GPT2Config) -> None:
         super().__init__()
         self.scales = config.longnet_scales
+        self.backend = config.longnet_backend
+        self.detach_scale_weights = (
+            config.longnet_detach_scale_weights or self.backend == "torchscale"
+        )
         # GPT-2 initializes this parameter container through its standard MHA path.
         self.layer = nn.MultiheadAttention(
             embed_dim=config.n_embd,
@@ -61,18 +66,21 @@ class LongNetAttention(nn.Module):
         if q.size(2) == 0:
             return self._project_output(q)
 
+        output_dtype = v.dtype
         dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
         # Keep scores, reductions and scale mixing in the accumulation dtype under AMP.
         with torch.autocast(device_type=x.device.type, enabled=False):
-            q_acc, k_acc, v_acc = q.to(dtype), k.to(dtype), v.to(dtype)
-            branches = [
-                self._attend_scale(q_acc, k_acc, v_acc, segment, stride)
-                for segment, stride in self.scales
-            ]
+            if self.backend == "torchscale":
+                attend = _longnet_torchscale.attend_scale
+            else:
+                q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
+                attend = self._attend_scale
+            branches = [attend(q, k, v, segment, stride) for segment, stride in self.scales]
             outputs, normalizers = zip(*branches, strict=True)
-            weights = torch.stack(normalizers).softmax(dim=0).unsqueeze(-1)
+            with torch.set_grad_enabled(torch.is_grad_enabled() and not self.detach_scale_weights):
+                weights = torch.stack(normalizers).softmax(dim=0).unsqueeze(-1)
             output = (torch.stack(outputs) * weights).sum(dim=0)
-        return self._project_output(output.to(v.dtype))
+        return self._project_output(output.to(output_dtype))
 
     def _attend_scale(
         self, q: Tensor, k: Tensor, v: Tensor, segment: int, stride: int
