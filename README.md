@@ -55,6 +55,12 @@ uv run --locked train --data data/kv_retrieval --train-flops 1000000000000 --att
 и число блоков на запрос, включая текущий. В YAML они называются `moba_block_size`
 и `moba_top_k` в секции `model`.
 
+### LongNet на Tesla T4
+
+Для `attention: longnet` задайте `longnet_scales`. LongNet использует раскладку
+TorchScale и каузальное ядро xFormers CUTLASS. Требуются CUDA и FP16.
+[Окружение, проверка и бенчмарк LongNet](docs/longnet-torchscale.md).
+
 ## Устройство запуска и трекинг
 
 Результаты одного запуска раскладываются так:

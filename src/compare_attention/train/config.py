@@ -178,4 +178,6 @@ class TrainConfig(BaseModel):
     def _validate_attention_dtype(self) -> TrainConfig:
         if self.model.attention == "moba" and self.schedule.dtype != "float16":
             raise ValueError("MoBA training requires dtype float16")
+        if self.model.attention == "longnet" and self.schedule.dtype != "float16":
+            raise ValueError("TorchScale LongNet training requires dtype float16")
         return self

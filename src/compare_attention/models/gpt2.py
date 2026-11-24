@@ -1,7 +1,7 @@
 """GPT-2 с подменяемым блоком внимания.
 
 Pre-norm, GELU-MLP и абсолютные позиционные эмбеддинги — общие.
-В каждом блоке используется Classic, DeltaNet или MoBA.
+В каждом блоке используется Classic, DeltaNet, MoBA или LongNet.
 """
 
 import math

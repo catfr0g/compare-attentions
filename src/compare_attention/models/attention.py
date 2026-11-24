@@ -4,6 +4,7 @@ from torch import nn
 
 from compare_attention.models.classic import ClassicAttention
 from compare_attention.models.config import GPT2Config
+from compare_attention.models.longnet import LongNetAttention
 
 
 def build_attention(config: GPT2Config, layer_idx: int = 0) -> nn.Module:
@@ -18,6 +19,8 @@ def build_attention(config: GPT2Config, layer_idx: int = 0) -> nn.Module:
 
         require_extension()
         return MoBAAttention(config)
+    if config.attention == "longnet":
+        return LongNetAttention(config)
     # Optional CUDA backend is loaded only when selected; model math is unchanged.
     from compare_attention.models.deltanet import DeltaNet  # pylint: disable=import-outside-toplevel
 

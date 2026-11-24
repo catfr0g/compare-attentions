@@ -294,3 +294,47 @@ def test_production_delta_bound_and_recompute_is_not_global_three_x() -> None:
         "forward": 2 * 8 * 512 * 768 * 8192,
         "backward": 4 * 8 * 512 * 768 * 8192,
     }
+
+
+@pytest.mark.parametrize(
+    ("time", "scales", "heads"),
+    [(12, ((3, 1), (5, 3), (7, 4)), 4), (512, ((64, 1), (256, 2), (512, 4)), 4)],
+)
+def test_longnet_cost_matches_independent_group_enumeration(time, scales, heads):
+    from compare_attention.train.flops import estimate_step  # pylint: disable=import-outside-toplevel
+
+    vocab = time + 5
+    config = cost_config(
+        attention="longnet",
+        longnet_scales=scales,
+        n_embd=32 * heads,
+        n_head=heads,
+        block_size=time,
+        vocab_size=vocab,
+    )
+    config = config.model_copy(
+        update={
+            "dataset": KVRetrievalConfig(vocab_size=vocab, input_seq_len=time, num_kv_pairs=1),
+            "schedule": config.schedule.model_copy(update={"dtype": "float16"}),
+        }
+    )
+    sizes = [
+        len(range(start + head % stride, min(start + segment, time), stride))
+        for segment, stride in scales
+        for start in range(0, time, segment)
+        for head in range(heads)
+    ]
+    squares = sum(size**2 for size in sizes)
+    cost = estimate_step(config)
+    forward = 2 * config.schedule.batch_size * 32 * config.model.n_layer * squares
+    for name in ("attention.qk", "attention.av"):
+        assert cost.breakdown[name] == {"forward": forward, "backward": 2 * forward}
+    assert cost.metadata["longnet_scales"] == [list(scale) for scale in scales]
+    assert cost.metadata["longnet_group_length_squared_sum"] == squares
+    assert cost.to_dict() == json.loads(json.dumps(cost.to_dict()))
+    if time == 512:
+        assert squares == heads * time**2 * 0.3125
+
+    fp32 = config.schedule.model_copy(update={"dtype": "float32"})
+    with pytest.raises(ValueError, match="requires dtype float16"):
+        estimate_step(config.model_copy(update={"schedule": fp32}))
