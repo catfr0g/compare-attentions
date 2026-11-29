@@ -6,15 +6,19 @@ from pathlib import Path
 import torch
 import yaml
 
-from compare_attention.models.config import GPT2Config
+from compare_attention.models.config import CHECKPOINT_OPTIONAL_MODEL_FIELDS, GPT2Config
 from compare_attention.models.gpt2 import GPT2
 from compare_attention.train.checkpoint import _validate_model, load_checkpoint
 from compare_attention.train.identity import parameter_fingerprint
 
 
-def _model_config(mapping):
-    if not isinstance(mapping, dict) or set(mapping) != set(GPT2Config.model_fields):
+def _model_config(mapping, *, from_checkpoint=True):
+    fields = set(GPT2Config.model_fields)
+    required = fields - CHECKPOINT_OPTIONAL_MODEL_FIELDS
+    if not isinstance(mapping, dict) or not required <= mapping.keys() <= fields:
         raise ValueError("complete checkpoint model config is required")
+    if from_checkpoint:
+        return GPT2Config.from_checkpoint(mapping)
     return GPT2Config.model_validate(mapping)
 
 
@@ -60,7 +64,7 @@ def load_evaluation_model(checkpoint, config=None):
         explicit = yaml.safe_load(Path(config).read_text(encoding="utf-8"))
         if not isinstance(explicit, dict):
             raise ValueError("YAML config must contain a complete model mapping")
-        requested = _model_config(explicit.get("model"))
+        requested = _model_config(explicit.get("model"), from_checkpoint=False)
         if identity is not None and requested != model_config:
             raise ValueError("explicit config conflicts with checkpoint config")
         model_config = requested

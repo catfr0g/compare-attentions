@@ -11,12 +11,14 @@ import pytest
 import torch
 import yaml
 
+from compare_attention.data.sorting import prepare_sorting
 from compare_attention.data.store import prepare_kv_retrieval
 from compare_attention.train.backup import BackupTracker
 from compare_attention.train.checkpoint import load_checkpoint
 from compare_attention.train.distributed import distributed_run
 from compare_attention.train.flops import estimate_step
 from compare_attention.train.loop import train
+from compare_attention.train.lr_schedule import next_learning_rate
 from tests.compare_attention.data.factories import config as data_config
 from tests.compare_attention.models.factories import gpt2_config
 from tests.compare_attention.train.factories import train_config
@@ -269,6 +271,89 @@ def test_two_rank_dropout_checkpoint_resume_is_bitwise_after_rng_consuming_repla
     ]
     owned = json.loads((checkpoints / ".owned.json").read_text())
     assert [row["step"] for row in owned] == [4, 6, 7]  # real pre-prune journal
+
+
+def test_sorting_moba_prices_two_local_batches_for_training_and_resume(tmp_path):
+    data = tmp_path / "data"
+    prepare_sorting(data, n_train=65, n_val=2, n_test=1)
+    model = gpt2_config(
+        attention="moba",
+        vocab_size=8,
+        block_size=512,
+        n_layer=1,
+        n_head=1,
+        n_embd=32,
+        moba_block_size=64,
+        moba_top_k=3,
+    )
+    config = train_config(
+        data,
+        model=model,
+        batch_size=64,
+        seed=202,
+        dtype="float16",
+        val_every_steps=1,
+        checkpoint_every_steps=2,
+    )
+    local_config = config.model_copy(
+        update={"schedule": config.schedule.model_copy(update={"batch_size": 32})}
+    )
+    local_cost = estimate_step(local_config)
+    single_cost = estimate_step(config)
+    assert local_cost.metadata["shape"]["sequence_length"] == 128
+    assert (
+        single_cost.breakdown["attention.routing"]["forward"]
+        == 4 * (local_cost.breakdown["attention.routing"]["forward"])
+        > 0
+    )
+    step_cost = 2 * local_cost.total
+    # This budget needs three rank-local updates, but only two monolithic updates.
+    budget = 2 * step_cost + 1
+    assert single_cost.total < budget <= 2 * single_cost.total
+    config = config.model_copy(
+        update={
+            "schedule": config.schedule.model_copy(update={"train_flops": budget}),
+            "optim": config.optim.model_copy(update={"lr_schedule": "warmup_cosine"}),
+        }
+    )
+    (tmp_path / "config.json").write_text(config.model_dump_json(), encoding="utf-8")
+    launch(tmp_path, "moba-resume")
+
+    expected = single_cost.to_dict()
+    for phase in ("forward", "backward", "total"):
+        expected[phase] = 2 * getattr(local_cost, phase)
+    expected["breakdown"] = {
+        name: {phase: 2 * cost for phase, cost in term.items()}
+        for name, term in local_cost.breakdown.items()
+    }
+    partial = load_checkpoint(tmp_path / "partial/checkpoints/latest.json")
+    assert partial["step"] == partial["precision"]["optimizer_steps"] == 2
+    assert partial["flops"] == 2 * step_cost
+    assert partial["identity"]["accounting"] == expected
+
+    for name in ("full", "resumed"):
+        directory = tmp_path / name
+        identity = json.loads((directory / "run_identity.json").read_text())
+        assert identity["accounting"] == identity["recorded_flops"] == expected
+        distributed = identity["distributed"]
+        assert distributed["global_step_flops"] == step_cost
+        assert [rank["accounting"] for rank in distributed["ranks"]] == [local_cost.to_dict()] * 2
+        payload = load_checkpoint(directory / "checkpoints/latest.json")
+        assert payload["step"] == payload["precision"]["optimizer_steps"] == 3
+        assert payload["flops"] == payload["step"] * step_cost
+        assert payload["identity"]["accounting"] == expected
+
+        rows = [json.loads(line) for line in (directory / "metrics.jsonl").read_text().splitlines()]
+        for kind in ("step", "learning_rate", "validation"):
+            assert [row["flops"] for row in rows if row["type"] == kind] == [
+                step * step_cost for step in range(1, 4)
+            ]
+        assert [row["learning_rate"] for row in rows if row["type"] == "learning_rate"] == [
+            next_learning_rate(config.optim, budget, step * step_cost, step_cost)
+            for step in range(3)
+        ]
+        assert rows[-1]["train_flops"] == 3 * step_cost
+        assert rows[-1]["stop_reason"] == "budget_exhausted"
 
 
 def test_torchrun_public_cli_has_one_canonical_writer_and_explicit_global_cost(tmp_path):

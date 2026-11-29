@@ -78,6 +78,31 @@ def test_json_contract_is_detached_and_records_conventions() -> None:
     assert "optimizer" in encoded["metadata"]["excluded"]
     encoded["breakdown"]["lm_head"]["forward"] = -1
     assert cost.breakdown["lm_head"]["forward"] > 0
+
+
+@pytest.mark.parametrize(
+    ("block_size", "top_k", "pairs", "gate_pairs"),
+    [(2, 2, 12, 8), (3, 2, 13, 8), (2, 1, 16, 0), (4, 3, 16, 0)],
+)
+def test_moba_cost_covers_routing_block_pairs_and_early_causal(
+    block_size, top_k, pairs, gate_pairs
+):
+    from compare_attention.train.flops import estimate_step  # pylint: disable=import-outside-toplevel
+
+    config = cost_config(attention="moba", n_embd=128, moba_block_size=block_size, moba_top_k=top_k)
+    config = config.model_copy(
+        update={"schedule": config.schedule.model_copy(update={"dtype": "float16"})}
+    )
+    cost = estimate_step(config)
+    assert cost.policy == "algorithmic_matmul_conv_moba_v1"
+    assert cost.metadata["routing"]["path"] == ("routed" if gate_pairs else "whole_sequence_causal")
+    assert cost.breakdown["attention.routing"] == {"forward": 512 * gate_pairs, "backward": 0}
+    for component in ("qk", "av"):
+        assert cost.breakdown[f"attention.{component}"] == {
+            "forward": 512 * pairs,
+            "backward": 1024 * pairs,
+        }
+    assert cost.breakdown["attention.qk_recompute"] == {"forward": 0, "backward": 1024 * pairs}
     with pytest.raises(FrozenInstanceError):
         cost.total = 0
 
@@ -269,3 +294,48 @@ def test_production_delta_bound_and_recompute_is_not_global_three_x() -> None:
         "forward": 2 * 8 * 512 * 768 * 8192,
         "backward": 4 * 8 * 512 * 768 * 8192,
     }
+
+
+@pytest.mark.parametrize(
+    ("time", "scales", "heads"),
+    [(12, ((3, 1), (5, 3), (7, 4)), 4), (512, ((64, 1), (256, 2), (512, 4)), 4)],
+)
+def test_longnet_cost_matches_independent_group_enumeration(time, scales, heads):
+    from compare_attention.train.flops import estimate_step  # pylint: disable=import-outside-toplevel
+
+    vocab = time + 5
+    config = cost_config(
+        attention="longnet",
+        longnet_scales=scales,
+        n_embd=32 * heads,
+        n_head=heads,
+        block_size=time,
+        vocab_size=vocab,
+    )
+    config = config.model_copy(
+        update={
+            "dataset": KVRetrievalConfig(vocab_size=vocab, input_seq_len=time, num_kv_pairs=1),
+            "schedule": config.schedule.model_copy(update={"dtype": "float16"}),
+        }
+    )
+    sizes = [
+        len(range(start + head % stride, min(start + segment, time), stride))
+        for segment, stride in scales
+        for start in range(0, time, segment)
+        for head in range(heads)
+    ]
+    squares = sum(size**2 for size in sizes)
+    cost = estimate_step(config)
+    assert estimate_step(config, world_size=2) == cost
+    forward = 2 * config.schedule.batch_size * 32 * config.model.n_layer * squares
+    for name in ("attention.qk", "attention.av"):
+        assert cost.breakdown[name] == {"forward": forward, "backward": 2 * forward}
+    assert cost.metadata["longnet_scales"] == [list(scale) for scale in scales]
+    assert cost.metadata["longnet_group_length_squared_sum"] == squares
+    assert cost.to_dict() == json.loads(json.dumps(cost.to_dict()))
+    if time == 512:
+        assert squares == heads * time**2 * 0.3125
+
+    fp32 = config.schedule.model_copy(update={"dtype": "float32"})
+    with pytest.raises(ValueError, match="requires dtype float16"):
+        estimate_step(config.model_copy(update={"schedule": fp32}))
