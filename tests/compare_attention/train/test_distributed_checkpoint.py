@@ -101,3 +101,12 @@ def test_rank_initialization_identity_must_agree_before_resume_trackers_start(ar
     broken["integrity_sha256"] = _digest(broken)
     with pytest.raises(ValueError, match="initialization"):
         validate(broken)
+
+
+def test_rank_accounting_must_agree_even_with_a_valid_checksum(artifact):
+    _, payload = artifact
+    broken = copy.deepcopy(payload)
+    broken["distributed"]["ranks"][1]["identity"]["accounting"]["forward"] += 1
+    broken["integrity_sha256"] = _digest(broken)
+    with pytest.raises(ValueError, match="accounting"):
+        validate(broken)

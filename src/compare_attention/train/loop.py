@@ -72,13 +72,14 @@ def _train(
     _seed(config.schedule.seed)
     effective_seed = torch.initial_seed()
     model = local_call(lambda: GPT2(config.model), "construct_model")
-    step_cost = estimate_step(config)
+    run = current()
+    step_cost = estimate_step(config, world_size=run.world_size if run is not None else 1)
     if step_cost.total <= 0:
         raise ValueError("analytical training step FLOPs must be positive")
     identity = initialized_identity(config, model, effective_seed)
     identity["recorded_flops"] = step_cost.to_dict()
     identity["accounting"] = step_cost.to_dict()
-    if current() is not None:
+    if run is not None:
         initialize_evidence(config, identity)
     device = _device()
     precision = None
@@ -120,9 +121,7 @@ def _train(
             precision.activate() if precision is not None else nullcontext(),
             failure_phase("training"),
         ):
-            result = _run(
-                config, compiled, moved, device, mirror, step_cost.total, identity, resume_from
-            )
+            result = _run(config, compiled, moved, device, mirror, identity, resume_from)
             if precision is not None and (
                 precision.optimizer_steps != result.steps or precision.skipped_optimizer_steps
             ):
@@ -180,8 +179,7 @@ def _run(
     tensors: tuple[Tensor, Tensor, Tensor, Tensor],
     device: torch.device,
     tracker: Tracker,
-    step_flops: int,
-    identity: dict | None = None,
+    identity: dict,
     resume_from: Path | None = None,
 ) -> TrainResult:
     # The run binds measured speed, stopping and checkpoint provenance together.
@@ -194,10 +192,8 @@ def _run(
     )
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
-    control = TrainingControl(config, model, optimizer, tracker, identity or {}, resume_from)
-    elapsed, losses, spent, quality = _fit(
-        config, model, optimizer, tensors, tracker, step_flops, control
-    )
+    control = TrainingControl(config, model, optimizer, tracker, identity, resume_from)
+    elapsed, losses, spent, quality = _fit(config, model, optimizer, tensors, tracker, control)
     speed = _measured_speed(train_x, config, device, elapsed, len(losses))
     return TrainResult(
         steps=len(losses),
@@ -234,9 +230,9 @@ def _fit(
     optimizer: torch.optim.Optimizer,
     tensors: tuple[Tensor, Tensor, Tensor, Tensor],
     tracker: Tracker,
-    step_flops: int,
     control: TrainingControl,
 ) -> tuple[float, list[float], int, Quality]:
+    step_flops = control.step_flops
     quality = None
     progress = tqdm(
         total=config.schedule.train_flops,

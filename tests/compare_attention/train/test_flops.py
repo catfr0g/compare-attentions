@@ -326,6 +326,7 @@ def test_longnet_cost_matches_independent_group_enumeration(time, scales, heads)
     ]
     squares = sum(size**2 for size in sizes)
     cost = estimate_step(config)
+    assert estimate_step(config, world_size=2) == cost
     forward = 2 * config.schedule.batch_size * 32 * config.model.n_layer * squares
     for name in ("attention.qk", "attention.av"):
         assert cost.breakdown[name] == {"forward": forward, "backward": 2 * forward}

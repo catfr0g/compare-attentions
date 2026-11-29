@@ -90,7 +90,8 @@ def resume_proof(root, config, rank):
                 resume_from=root / "partial/checkpoints/latest.json" if name == "resumed" else None,
             )
         except RuntimeError as error:
-            assert name == "partial"
+            if name != "partial":
+                raise
             failure = primary_failure(error, "training")
             assert failure["phase"] == "save_checkpoint"
             assert failure["exception_class"] == "RuntimeError"
@@ -103,6 +104,26 @@ def resume_proof(root, config, rank):
             assert name != "partial"
             torch.save(draws(), root / f"{name}-next-{rank}.pt")
             (root / f"{name}-result-{rank}.json").write_text(result.model_dump_json())
+
+
+def moba_resume_proof(root, config, rank):
+    from unittest.mock import patch
+
+    from compare_attention.models import _moba_turing
+    from compare_attention.models.moba import MoBAAttention
+    from compare_attention.train import loop
+
+    def cpu_attention(self, inputs):
+        # Stand in for the CUDA attention kernel while exercising real optimizer updates.
+        return self.out_proj(sum(self.qkv_proj(inputs).chunk(3, dim=-1)))
+
+    with (
+        patch.object(_moba_turing, "require_extension"),
+        patch.object(MoBAAttention, "forward", cpu_attention),
+        patch.object(loop, "Precision", side_effect=lambda _device: CpuScalerPrecision()),
+        distributed_run(True),
+    ):
+        resume_proof(root, config, rank)
 
 
 def main():
@@ -153,6 +174,9 @@ def main():
     if len(sys.argv) > 2 and sys.argv[2] == "resume":
         with distributed_run(True):
             resume_proof(root, config, rank)
+        return
+    if len(sys.argv) > 2 and sys.argv[2] == "moba-resume":
+        moba_resume_proof(root, config, rank)
         return
     from torch.optim.optimizer import register_optimizer_step_post_hook
 

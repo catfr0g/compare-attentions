@@ -123,11 +123,15 @@ def _longnet_group_squares(model: GPT2Config, time: int) -> int:
     return squares
 
 
-def estimate_step(config: TrainConfig) -> StepFlops:
-    """Count each dense operator and its input/weight gradients separately."""
+def estimate_step(config: TrainConfig, *, world_size: int = 1) -> StepFlops:
+    """Price one optimizer step across equally sized data-parallel ranks."""
     _validate(config)
     model = config.model
-    batch, time, width = (config.schedule.batch_size, config.dataset.input_seq_len, model.n_embd)
+    global_batch = config.schedule.batch_size
+    if world_size < 1 or global_batch % world_size:
+        raise ValueError("global batch must be divisible by a positive world_size")
+    batch = global_batch // world_size
+    time, width = config.dataset.input_seq_len, model.n_embd
     tokens = batch * time
     breakdown = {}
     routing = None
@@ -162,12 +166,16 @@ def estimate_step(config: TrainConfig) -> StepFlops:
     linear("mlp.expand", width, 4 * width, model.n_layer)
     linear("mlp.contract", 4 * width, width, model.n_layer)
     linear("lm_head", width, model.vocab_size)
+    # Evaluate nonlinear operators on the rank-local shape before summing work.
+    for term in breakdown.values():
+        term["forward"] *= world_size
+        term["backward"] *= world_size
     forward = sum(term["forward"] for term in breakdown.values())
     backward = sum(term["backward"] for term in breakdown.values())
     metadata = {
         "schema_version": 1,
         "shape": {
-            "batch_size": batch,
+            "batch_size": global_batch,
             "sequence_length": time,
             "hidden_size": width,
             "num_heads": model.n_head,

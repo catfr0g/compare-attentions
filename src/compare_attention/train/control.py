@@ -51,6 +51,10 @@ class TrainingControl:  # pylint: disable=too-many-instance-attributes
         if resume_from is not None:
             self._resume(Path(resume_from))
 
+    @property
+    def step_flops(self) -> int:
+        return self.identity["accounting"]["total"]
+
     def _resume(self, path: Path) -> None:
         payload = local_call(lambda: load_checkpoint(path), "load_checkpoint")
         if (run := current()) is not None:
@@ -73,7 +77,7 @@ class TrainingControl:  # pylint: disable=too-many-instance-attributes
             raise ValueError("Cannot resume an already exhausted training budget")
         # Re-emit recorded history into the NEW result directory/tracker, not the old journal.
         by_flops = {row["flops"]: row for row in self.validations}
-        cost = self.identity["accounting"]["total"]
+        cost = self.step_flops
         for step, loss in enumerate(self.losses, 1):
             self.tracker.log_loss(loss, step * cost)
             learning_rate = next_learning_rate(
