@@ -19,7 +19,7 @@ from typing import Literal
 
 import tyro
 import yaml
-from dotenv import find_dotenv, load_dotenv
+from dotenv import dotenv_values, find_dotenv, load_dotenv
 from pydantic import BaseModel, ConfigDict, Field
 from tyro.conf import OmitArgPrefixes
 
@@ -383,11 +383,8 @@ def prepare_env_file(source: Path, target: Path) -> Path:
     """Минимум ключей в env-файле датасета: KAGGLE_* и незаполненные не попадают."""
     if not source.is_file():
         return target
-    rows = []
-    for line in source.read_text(encoding="utf-8").splitlines():
-        key, _, value = line.partition("=")
-        if key.strip() in _KERNEL_KEYS and value.strip():
-            rows.append(f"{key.strip()}={value.strip()}")
+    values = dotenv_values(source)
+    rows = [f"{key}={values[key]}" for key in _KERNEL_KEYS if values.get(key)]
     target.write_text(chr(10).join(rows) + chr(10), encoding="utf-8")
     return target
 

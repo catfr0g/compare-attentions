@@ -71,7 +71,21 @@ def offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kaggle_run, "load_dotenv", lambda *_args: None)
     monkeypatch.setattr(kaggle_run, "find_dotenv", lambda **_kwargs: "")
     monkeypatch.setattr(kaggle_run, "_prepare_kaggle_cli", lambda: None)
-    monkeypatch.setattr(kaggle_run, "prepare_env_file", lambda *_args: None)
+
+
+def test_stage_environment_parses_quoted_credentials(tmp_path: Path) -> None:
+    source = tmp_path / ".env"
+    source.write_text(
+        'CLEARML_API_ACCESS_KEY="example-access"\n'
+        "CLEARML_API_SECRET_KEY='example=secret' # clearml\n"
+        "KAGGLE_API_TOKEN=excluded\n",
+        encoding="utf-8",
+    )
+    target = kaggle_run.prepare_env_file(source, tmp_path / "staged.env")
+    assert target.read_text(encoding="utf-8").splitlines() == [
+        "CLEARML_API_ACCESS_KEY=example-access",
+        "CLEARML_API_SECRET_KEY=example=secret",
+    ]
 
 
 def write_config(path: Path, budget: int = 12) -> Path:
