@@ -55,7 +55,10 @@ def _secrets() -> None:
 
 def main() -> None:
     _secrets()
-    wheels = glob.glob({wheel_glob!r}, recursive=True)
+    project_wheels = glob.glob({wheel_glob!r}, recursive=True)
+    if len(project_wheels) != 1:
+        raise RuntimeError("Expected exactly one compare_attention wheel in Kaggle inputs")
+    wheels = project_wheels
     pinned = glob.glob("/kaggle/input/**/requirements.txt", recursive=True)
     if pinned:
         subprocess.check_call(
@@ -70,6 +73,12 @@ def main() -> None:
                 pinned[0],
             ]
         )
+    moba_wheel_glob = {moba_wheel_glob!r}
+    if moba_wheel_glob is not None:
+        moba_wheels = glob.glob(moba_wheel_glob, recursive=True)
+        if len(moba_wheels) != 1:
+            raise RuntimeError("Expected exactly one flash_attn_turing wheel in Kaggle inputs")
+        wheels.append(moba_wheels[0])
     subprocess.check_call(
         [
             sys.executable,
@@ -79,7 +88,7 @@ def main() -> None:
             "-q",
             "--no-deps",
             "--root-user-action=ignore",
-            wheels[0],
+            *wheels,
         ]
     )
     subprocess.check_call(

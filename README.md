@@ -59,7 +59,7 @@ uv run --locked train --data data/kv_retrieval --train-flops 1000000000000 --att
 
 Для `attention: longnet` задайте `longnet_scales`. LongNet использует раскладку
 TorchScale и каузальное ядро xFormers CUTLASS. Требуются CUDA и FP16.
-[Окружение, запуск и проверка LongNet](docs/longnet-torchscale.md).
+[Окружение, запуск, проверка и бенчмарк LongNet](docs/longnet-torchscale.md).
 
 ## Устройство запуска и трекинг
 
