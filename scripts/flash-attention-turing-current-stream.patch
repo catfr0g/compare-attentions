@@ -1,0 +1,70 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 7ea79a5..c289a7c 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -481,6 +481,7 @@ mha_varlen_bwd(at::Tensor q,
+ 
+ 
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++    m.attr("uses_current_stream") = true;
+     m.def("fwd", &mha_fwd, "Forward pass");
+     m.def("bwd", &mha_bwd, "Backward pass");
+     m.def("varlen_fwd", &mha_varlen_fwd, "Varlen forward pass");
+diff --git a/csrc/flash_attn/src/flash_bwd_launch_template.h b/csrc/flash_attn/src/flash_bwd_launch_template.h
+index 6a692ab..35a95f7 100644
+--- a/csrc/flash_attn/src/flash_bwd_launch_template.h
++++ b/csrc/flash_attn/src/flash_bwd_launch_template.h
+@@ -1,5 +1,6 @@
+ 
+ #pragma once
++#include <c10/cuda/CUDAStream.h>
+ #include "flash.h"
+ #include "flash_bwd_kernel.h"
+ #include "flash_bwd_preprocess_kernel.h"
+@@ -83,7 +84,7 @@ void run_flash_bwd(Flash_bwd_params &params) {
+     // so each thread block process 32 rows
+     dim3 dimGrid_dot_do_o(params.b, params.h, (params.seqlen_q + 32 - 1) / 32);
+     dim3 dimBlock_dot_do_o(1024);
+-    flash_bwd_dot_do_o_kernel<Kernel_traits, Is_causal><<<dimGrid_dot_do_o, dimBlock_dot_do_o>>>(params.o_ptr,
++    flash_bwd_dot_do_o_kernel<Kernel_traits, Is_causal><<<dimGrid_dot_do_o, dimBlock_dot_do_o, 0, c10::cuda::getCurrentCUDAStream().stream()>>>(params.o_ptr,
+                     params.do_ptr,
+                     params.do_o_ptr,
+                     params.cu_seqlens_q,
+@@ -102,7 +103,7 @@ void run_flash_bwd(Flash_bwd_params &params) {
+     //auto dq_kernel = flash_bwd_dk_dv_kernel<Kernel_traits, Is_causal>;
+     BOOL_SWITCH(is_even_MN, Is_even_MN, [&] {
+     cudaFuncSetAttribute(flash_bwd_dq_kernel<Kernel_traits, Is_causal, Is_even_MN>, cudaFuncAttributeMaxDynamicSharedMemorySize, maxbytes);
+-    flash_bwd_dq_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid_dq, dimBlock_dq, maxbytes>>>(params.q_ptr,
++    flash_bwd_dq_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid_dq, dimBlock_dq, maxbytes, c10::cuda::getCurrentCUDAStream().stream()>>>(params.q_ptr,
+                                             params.k_ptr,
+                                             params.v_ptr,
+                                             params.l_ptr,
+@@ -124,7 +125,7 @@ void run_flash_bwd(Flash_bwd_params &params) {
+      BOOL_SWITCH(is_even_MN, Is_even_MN, [&] {
+          //auto dk_dv_kernel = flash_bwd_dk_dv_kernel<Kernel_traits, Is_causal>;
+          cudaFuncSetAttribute(flash_bwd_dk_dv_kernel<Kernel_traits, Is_causal, Is_even_MN>, cudaFuncAttributeMaxDynamicSharedMemorySize, maxbytes);
+-         flash_bwd_dk_dv_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid_dk_dv, dimBlock_dk_dv, maxbytes>>>(params.q_ptr,
++         flash_bwd_dk_dv_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid_dk_dv, dimBlock_dk_dv, maxbytes, c10::cuda::getCurrentCUDAStream().stream()>>>(params.q_ptr,
+                                                  params.k_ptr,
+                                                  params.v_ptr,
+                                                  params.l_ptr,
+diff --git a/csrc/flash_attn/src/flash_fwd_launch_template.h b/csrc/flash_attn/src/flash_fwd_launch_template.h
+index 21f6180..064733a 100644
+--- a/csrc/flash_attn/src/flash_fwd_launch_template.h
++++ b/csrc/flash_attn/src/flash_fwd_launch_template.h
+@@ -1,5 +1,6 @@
+ 
+ #pragma once
++#include <c10/cuda/CUDAStream.h>
+ #include "flash.h"
+ #include "flash_fwd_kernel.h"
+ #include <cutlass/numeric_types.h>
+@@ -67,7 +68,7 @@ void run_flash_fwd(Flash_fwd_params &params) {
+ 
+     BOOL_SWITCH(is_even_MN, Is_even_MN, [&] {
+         cudaFuncSetAttribute(flash_fwd_kernel<Kernel_traits, Is_causal, Is_even_MN>, cudaFuncAttributeMaxDynamicSharedMemorySize, maxbytes);
+-        flash_fwd_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid, dimBlock, maxbytes>>>(params.q_ptr,
++        flash_fwd_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid, dimBlock, maxbytes, c10::cuda::getCurrentCUDAStream().stream()>>>(params.q_ptr,
+                                                                                     params.k_ptr,
+                                                                                     params.v_ptr,
+                                                                                     params.o_ptr,

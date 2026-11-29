@@ -18,6 +18,7 @@ from compare_attention.train.config import (
 from compare_attention.train.flops_delta import delta_attention_cost
 
 POLICY = "algorithmic_matmul_conv_v2"
+MOBA_POLICY = "algorithmic_matmul_conv_moba_v1"
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,10 @@ def _validate(config: TrainConfig) -> None:
         raise ValueError("block_size must cover the dataset sequence")
     if schedule.batch_size > dataset.n_train:
         raise ValueError("batch_size must not exceed the training split")
+    if model.attention == "moba" and schedule.dtype != "float16":
+        raise ValueError("MoBA training requires dtype float16")
+    if model.attention == "longnet" and schedule.dtype != "float16":
+        raise ValueError("TorchScale LongNet training requires dtype float16")
     if (
         model.attention == "deltanet"
         and dataset.input_seq_len > DELTA_CHUNKED_ABOVE
@@ -77,25 +82,80 @@ def _validate(config: TrainConfig) -> None:
         raise ValueError("deltanet sequences longer than 64 require bfloat16 or float16")
 
 
-def estimate_step(config: TrainConfig) -> StepFlops:
-    """Count each dense operator and its input/weight gradients separately."""
+def _moba_attention_cost(batch: int, time: int, model: GPT2Config):
+    block_size = model.moba_block_size
+    past_candidates = (time - 1) // block_size
+    past_top_k = model.moba_top_k - 1
+    routed = past_candidates > 0 and past_top_k > 0
+    contraction = 2 * batch * model.n_embd * model.n_layer
+    gate = 0
+    pairs = time * time
+    if routed:
+        # The gate is dense over every token and all nonfinal blocks in the batch.
+        gate = contraction * time * batch * past_candidates
+        pairs = sum(
+            length * (length + min(block, past_top_k) * block_size)
+            for block, start in enumerate(range(0, time, block_size))
+            for length in (min(block_size, time - start),)
+        )
+    qk = contraction * pairs
+    return {
+        "attention.routing": {"forward": gate, "backward": 0},
+        "attention.qk": {"forward": qk, "backward": 2 * qk},
+        "attention.av": {"forward": qk, "backward": 2 * qk},
+        "attention.qk_recompute": {"forward": 0, "backward": 2 * qk},
+    }, {
+        "block_size": block_size,
+        "top_k_including_current": model.moba_top_k,
+        "path": "routed" if routed else "whole_sequence_causal",
+    }
+
+
+def _longnet_group_squares(model: GPT2Config, time: int) -> int:
+    squares = 0
+    for segment, stride in model.longnet_scales:
+        full, tail = divmod(time, segment)
+        for head in range(model.n_head):
+            offset = head % stride
+            length = (segment + stride - 1 - offset) // stride
+            tail_length = (tail + stride - 1 - offset) // stride
+            squares += full * length**2 + tail_length**2
+    return squares
+
+
+def estimate_step(config: TrainConfig, *, world_size: int = 1) -> StepFlops:
+    """Price one optimizer step across equally sized data-parallel ranks."""
     _validate(config)
     model = config.model
-    batch, time, width = (config.schedule.batch_size, config.dataset.input_seq_len, model.n_embd)
+    global_batch = config.schedule.batch_size
+    if world_size < 1 or global_batch % world_size:
+        raise ValueError("global batch must be divisible by a positive world_size")
+    batch = global_batch // world_size
+    time, width = config.dataset.input_seq_len, model.n_embd
     tokens = batch * time
     breakdown = {}
+    routing = None
 
     def linear(name: str, inputs: int, outputs: int, layers: int = 1) -> None:
         forward = 2 * tokens * inputs * outputs * layers
         # Both floating-point input and weight require gradients at these sites.
         breakdown[name] = {"forward": forward, "backward": 2 * forward}
 
-    if model.attention == "classic":
+    if model.attention in ("classic", "moba", "longnet"):
         linear("attention.qkv", width, 3 * width, model.n_layer)
         linear("attention.output", width, width, model.n_layer)
+    if model.attention in ("classic", "longnet"):
+        group_squares = (
+            _longnet_group_squares(model, time)
+            if model.attention == "longnet"
+            else model.n_head * time**2
+        )
         for name in ("attention.qk", "attention.av"):
-            forward = 2 * batch * time * time * width * model.n_layer
+            forward = 2 * batch * (width // model.n_head) * model.n_layer * group_squares
             breakdown[name] = {"forward": forward, "backward": 2 * forward}
+    elif model.attention == "moba":
+        moba_cost, routing = _moba_attention_cost(batch, time, model)
+        breakdown.update(moba_cost)
     else:
         breakdown.update(
             {
@@ -106,12 +166,16 @@ def estimate_step(config: TrainConfig) -> StepFlops:
     linear("mlp.expand", width, 4 * width, model.n_layer)
     linear("mlp.contract", 4 * width, width, model.n_layer)
     linear("lm_head", width, model.vocab_size)
+    # Evaluate nonlinear operators on the rank-local shape before summing work.
+    for term in breakdown.values():
+        term["forward"] *= world_size
+        term["backward"] *= world_size
     forward = sum(term["forward"] for term in breakdown.values())
     backward = sum(term["backward"] for term in breakdown.values())
     metadata = {
         "schema_version": 1,
         "shape": {
-            "batch_size": batch,
+            "batch_size": global_batch,
             "sequence_length": time,
             "hidden_size": width,
             "num_heads": model.n_head,
@@ -142,4 +206,22 @@ def estimate_step(config: TrainConfig) -> StepFlops:
             "hardware_instructions",
         ],
     }
-    return StepFlops(POLICY, forward, backward, forward + backward, breakdown, metadata)
+    policy = POLICY
+    if routing is not None:
+        policy = MOBA_POLICY
+        metadata.update(
+            included=["dense_matmul", "moba_routing_matmul", "moba_block_matmul"],
+            causal_convention="dense_square_within_causal_group",
+            recompute="ssiu_qk_recomputed_in_each_backward_kernel",
+            routing=routing,
+        )
+    elif model.attention == "longnet":
+        metadata.update(
+            included=["dense_matmul"],
+            causal_convention="dense_square",
+            recompute="none",
+            longnet_scales=[list(scale) for scale in model.longnet_scales],
+            longnet_group_length_squared_sum=group_squares,
+            longnet_matmul_forward_formula="2 * batch_size * head_dim * num_layers * sum(g^2)",
+        )
+    return StepFlops(policy, forward, backward, forward + backward, breakdown, metadata)

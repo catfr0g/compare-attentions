@@ -173,3 +173,11 @@ class TrainConfig(BaseModel):
         if long_deltanet and self.schedule.dtype == "float32":
             raise ValueError("deltanet sequences longer than 64 require bfloat16 or float16")
         return self
+
+    @model_validator(mode="after")
+    def _validate_attention_dtype(self) -> TrainConfig:
+        if self.model.attention == "moba" and self.schedule.dtype != "float16":
+            raise ValueError("MoBA training requires dtype float16")
+        if self.model.attention == "longnet" and self.schedule.dtype != "float16":
+            raise ValueError("TorchScale LongNet training requires dtype float16")
+        return self

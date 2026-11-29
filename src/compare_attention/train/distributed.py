@@ -250,8 +250,20 @@ def initialize_evidence(config, identity):
         len({row["initial_parameters_sha256"] for row in rows}) == 1,
         "initial parameters differ across ranks",
     )
+    accounting = identity["accounting"]
+    breakdown = accounting["breakdown"]
+    rank_costs = [row["accounting"] for row in rows]
     run.require(
-        sum(row["step_flops"] for row in rows) == identity["accounting"]["total"],
+        all(rank_cost["breakdown"].keys() == breakdown.keys() for rank_cost in rank_costs)
+        and all(
+            sum(rank_cost["breakdown"][name][phase] for rank_cost in rank_costs) == value
+            for name, term in breakdown.items()
+            for phase, value in term.items()
+        )
+        and all(
+            sum(rank_cost[field] for rank_cost in rank_costs) == accounting[field]
+            for field in ("forward", "backward", "total")
+        ),
         "global FLOPs do not equal sum of local priced shapes",
     )
     identity["schema_version"] = 3  # Explicitly outside all legacy single-device gates.
@@ -259,7 +271,7 @@ def initialize_evidence(config, identity):
         "world_size": run.world_size,
         "global_batch_size": config.schedule.batch_size,
         "local_batch_size": local_batch,
-        "global_step_flops": sum(row["step_flops"] for row in rows),
+        "global_step_flops": accounting["total"],
         "sharding": "ordered_cyclic_contiguous_v1",
         "ranks": rows,
     }

@@ -7,6 +7,7 @@ import torch
 from compare_attention.train import checkpoint as legacy
 from compare_attention.train.compiler import compiler_metadata
 from compare_attention.train.distributed import current
+from compare_attention.train.flops import estimate_step
 
 SHARDING = "ordered_cyclic_contiguous_v1"
 
@@ -166,6 +167,15 @@ def validate(payload):
         raise ValueError("DDP checkpoint canonical rank-zero state mismatch")
     if spec["global_batch_size"] != payload["config"]["schedule"]["batch_size"]:
         raise ValueError("DDP checkpoint global batch mismatch")
+    accounting = payload["identity"].get("accounting")
+    if (
+        not isinstance(accounting, dict)
+        or not legacy._integer(accounting.get("total"), 1)
+        or any(row["identity"].get("accounting") != accounting for row in rows)
+        or payload["flops"] != payload["step"] * accounting["total"]
+        or any(row["flops"] % accounting["total"] for row in payload["validation_history"])
+    ):
+        raise ValueError("DDP checkpoint accounting budget mismatch")
     if payload["integrity_sha256"] != legacy._digest(payload):
         raise ValueError("DDP checkpoint integrity checksum mismatch")
 
@@ -211,6 +221,9 @@ def preflight(path, config):
         raise ValueError("DDP checkpoint topology mismatch")
     if payload["config"] != config.model_dump(mode="json"):
         raise ValueError("DDP checkpoint config mismatch")
+    world_size = payload["distributed"]["topology"]["world_size"]
+    if payload["identity"]["accounting"] != estimate_step(config, world_size=world_size).to_dict():
+        raise ValueError("DDP checkpoint accounting does not match the rank-local shapes")
     stopping = payload["early_stopping"]
     if 0 < config.schedule.early_stopping_patience <= stopping["bad_validations"]:
         raise ValueError("Cannot resume a terminal early-stopped checkpoint")
