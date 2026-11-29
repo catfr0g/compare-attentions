@@ -39,3 +39,14 @@ PYTHONPATH=src CUDA_VISIBLE_DEVICES=0 python -m compare_attention.cli.train \
   --config experiments/fp16_k8_small/full/moba/seed_42.yaml \
   --tracker clearml
 ```
+
+## Запуск на Kaggle
+
+Скачайте собранный wheel в `dist/` локального checkout, если сборка выполнялась на удалённой машине. Launcher загружает wheel расширения вместе с wheel проекта в приватный датасет и устанавливает оба перед подготовкой данных и вызовом `train`.
+
+```bash
+uv run --locked python -m compare_attention.kaggle_run \
+  --config experiments/fp16_k8_small/full/moba/seed_42.yaml \
+  --moba-wheel dist/flash_attn_turing-*.whl \
+  --accelerator NvidiaTeslaT4 --slug moba-k8-small-seed42
+```
