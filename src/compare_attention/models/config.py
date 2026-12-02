@@ -16,7 +16,7 @@ from pydantic import (
     model_validator,
 )
 
-AttentionName = Literal["classic", "deltanet", "moba", "longnet"]
+AttentionName = Literal["classic", "deltanet", "moba", "longnet", "window", "window_hybrid"]
 _PositiveInt = Annotated[int, Field(strict=True, ge=1)]
 MOBA_HEAD_DIMS = (32, 64, 96, 128)
 _MOBA_BLOCK_SIZE = 64
@@ -45,6 +45,8 @@ class GPT2Config(BaseModel):
     longnet_backend: Literal["torchscale"] | None = Field(
         default=None, validate_default=True, exclude_if=lambda backend: backend is None
     )
+    window_size: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
+    global_every: int | None = Field(default=None, ge=2, exclude_if=lambda value: value is None)
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
@@ -89,6 +91,25 @@ class GPT2Config(BaseModel):
             raise ValueError("TorchScale LongNet requires head_dim 32 and zero dropout")
         return self
 
+    @model_validator(mode="after")
+    def _validate_window(self) -> GPT2Config:
+        if self.attention == "window":
+            if self.window_size is None:
+                raise ValueError("window_size is required when attention is 'window'")
+            if self.global_every is not None:
+                raise ValueError("global_every is only supported when attention is 'window_hybrid'")
+        elif self.attention == "window_hybrid":
+            if self.window_size is None:
+                raise ValueError("window_size is required when attention is 'window_hybrid'")
+            if self.global_every is None:
+                raise ValueError("global_every is required when attention is 'window_hybrid'")
+        else:
+            if self.window_size is not None:
+                raise ValueError("window_size is only supported for window attention variants")
+            if self.global_every is not None:
+                raise ValueError("global_every is only supported when attention is 'window_hybrid'")
+        return self
+
     @classmethod
     def from_checkpoint(cls, config: dict) -> GPT2Config:
         if config.get("attention") == "longnet" and config.get("longnet_backend") != "torchscale":
@@ -101,4 +122,6 @@ CHECKPOINT_OPTIONAL_MODEL_FIELDS = {
     "longnet_backend",
     "moba_block_size",
     "moba_top_k",
+    "window_size",
+    "global_every",
 }
