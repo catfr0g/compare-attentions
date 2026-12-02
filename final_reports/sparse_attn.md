@@ -16,6 +16,8 @@
 
 ![Пропускная способность обучения и пиковая память LongNet и MoBA](img/sparse_attn/sparse_training_efficiency.png)
 
+Полосы показывают среднее по трём seed, маркеры — отдельные запуски.
+
 ## Условия сравнения
 
 - **Модель.** GPT‑2 с заменой каузального внимания на LongNet или MoBA. 4 слоя, 4 головы, ширина 128.
@@ -26,12 +28,47 @@
 
 ## Механизмы и реализация
 
-- **LongNet** задаёт связи по позициям. Использовали три пары «длина сегмента, шаг» — `(64, 1)`, `(256, 2)`, `(512, 4)`. Адаптировали упаковку TorchScale к смещениям голов и неполным сегментам, добавили смешивание масштабов по log-sum-exp в FP32 и обёртку xFormers CUTLASS для Inductor. [Схема](img/sparse_attn/long_net_pic_one.png) · [Исходник TorchScale](https://github.com/microsoft/torchscale/blob/4d1e0e82e5adf86dd424f1463192635b73fc8efc/torchscale/component/dilated_attention.py) · [Модуль GPT‑2](../src/compare_attention/models/longnet.py) · [Обёртка CUTLASS](../src/compare_attention/models/_longnet_cutlass.py)
-- **MoBA** выбирает блоки по содержимому. Токен видит каузальный префикс своего блока и до двух предыдущих блоков, выбранных по сходству запроса со средним ключом блока. Адаптировали маршрутизацию MoonshotAI к FlashAttention для Turing. Входы дополняются с 32 до 64 признаков на голову с сохранением масштаба softmax 1/√32. Для запуска ядра использовали текущий CUDA-поток PyTorch. [Схема](img/sparse_attn/moba_pic_one.png) · [Исходник MoonshotAI](../docs/_moba_moonshot.sources.md) · [Модуль GPT‑2](../src/compare_attention/models/moba.py) · [Расширение для Turing](../docs/moba-turing.md) · [Адаптер](../src/compare_attention/models/_moba_turing.py) · [Патч CUDA-потока](../scripts/flash-attention-turing-current-stream.patch)
+### LongNet
+
+LongNet задаёт связи между токенами их позициями. На каждом масштабе последовательность разбивается на сегменты. Внутри сегмента голова с индексом `h` обрабатывает позиции с шагом `r` и смещением `h % r`. Использовали три пары «длина сегмента, шаг» — `(64, 1)`, `(256, 2)` и `(512, 4)`. В каждой группе внимание каузальное. Выходы масштабов смешиваются с весами из их нормализаторов softmax (log-sum-exp, LSE).
+
+> <img src="img/sparse_attn/long_net_pic_one.png" alt="Каузальные маски LongNet" width="500">
+
+> Три каузальные маски для одной головы при разных длинах сегмента и шагах.
+
+**Готовая основа и кернелы.** Взяли схему упаковки разрежённых групп из Microsoft TorchScale. На T4 упакованные группы обрабатывает готовое каузальное ядро `xFormers MemoryEfficientAttentionCutlassOp` в прямом и обратном проходах. [Исходник TorchScale](https://github.com/microsoft/torchscale/blob/4d1e0e82e5adf86dd424f1463192635b73fc8efc/torchscale/component/dilated_attention.py)
+
+**Что добавили.** Подключили LongNet к проекциям GPT‑2. Адаптировали упаковку и восстановление раскладки к смещениям `h % r` и неполным сегментам. Реализовали смешивание масштабов по LSE в FP32 с маскированием отсутствующих позиций. Зарегистрировали вызовы CUTLASS в `torch.library`, чтобы Inductor мог включать их в граф. [Раскладка](../src/compare_attention/models/_longnet_torchscale.py) · [Обёртка CUTLASS](../src/compare_attention/models/_longnet_cutlass.py) · [Модуль GPT‑2](../src/compare_attention/models/longnet.py)
+
+### MoBA
+
+MoBA (Mixture of Block Attention) выбирает связи по содержимому. Для каждого токена и головы оцениваются предыдущие блоки по скалярному произведению запроса со средним ключом блока. Токен всегда видит каузальный префикс своего блока и может видеть целиком до двух предыдущих блоков с наибольшими оценками. LSE объединяют внимание по выбранным блокам с общей нормализацией softmax.
+
+> <img src="img/sparse_attn/moba_pic_one.png" alt="Выбор блоков MoBA" width="500">
+
+> Один токен-запрос, оценки предыдущих блоков, два выбранных блока и видимая часть текущего блока.
+
+**Готовая основа и кернелы.** Взяли эффективную реализацию маршрутизации и объединения выходов от MoonshotAI. Для вычислений на T4 подключили внешнее расширение `ssiu/flash-attention-turing` с кернелами `varlen_fwd` и `varlen_bwd`. Одна ветвь выполняет каузальное внимание внутри текущего блока. Другая вычисляет внимание по целым выбранным блокам прошлого. [Исходник MoonshotAI](../docs/_moba_moonshot.sources.md) · [Версия расширения и сборка](../docs/moba-turing.md)
+
+**Что добавили.** Подключили MoBA к GPT‑2 и адаптировали маршрутизацию MoonshotAI к интерфейсу Turing. Адаптер преобразует раскладку LSE и дополняет входы кернела с 32 до 64 признаков на голову, сохраняя масштаб softmax 1/√32. Выход и градиенты возвращаются к ширине 32. В расширении пропатчили запуск кернелов на текущем CUDA-потоке PyTorch. [Модуль GPT‑2](../src/compare_attention/models/moba.py) · [Адаптер Turing](../src/compare_attention/models/_moba_turing.py) · [Патч CUDA-потока](../scripts/flash-attention-turing-current-stream.patch)
+
+Для обоих механизмов добавили конфигурации запусков, проверки выходов и градиентов и расчёт бюджета обучения. Для LongNet он учитывает размеры разрежённых групп. Для MoBA он учитывает матричные операции маршрутизации, внимание по блокам и повторное вычисление QK в обратном проходе Turing.
+
+## Графики качества и динамики обучения
+
+### Качество на тестовых выборках
+
+![Тестовое качество LongNet и MoBA на четырёх задачах](img/sparse_attn/sparse_test_quality.png)
+
+Ромбы показывают среднее, отрезки — ± одно выборочное стандартное отклонение. Круг, квадрат и треугольник соответствуют seed 202, 303 и 404. У каждой задачи своя шкала.
+
+### Динамика обучения
+
+![Валидационная кросс-энтропия в зависимости от бюджета обучения](img/sparse_attn/sparse_validation_loss.png)
+
+Каждая линия соответствует одному seed. Точки показывают фактические замеры на валидации. Для RULER вертикальная шкала логарифмическая. [Манифест журналов запусков](https://huggingface.co/efficient-nn-team/compare-attentions/blob/dc5d2796d31f751753f363ab426c9074dc9f35ae/comparisons/longnet-moba/manifest.csv)
 
 ## Дополнительные материалы
 
-- [Разброс тестовых метрик по seed](img/sparse_attn/sparse_test_quality.png).
-- [Валидационная кросс-энтропия по бюджету FLOPs](img/sparse_attn/sparse_validation_loss.png) · [Манифест журналов](https://huggingface.co/efficient-nn-team/compare-attentions/blob/dc5d2796d31f751753f363ab426c9074dc9f35ae/comparisons/longnet-moba/manifest.csv).
 - Пилоты на KV Retrieval с 8 парами ключ–значение и длиной входа 512. [LongNet в ClearML](https://app.clear.ml/projects/3f4cdf22d51a4efd9002512facf9a1ee/tasks/157f06d375084a3f8fe0b33cd1798dbc/output/log) · [MoBA в ClearML](https://app.clear.ml/projects/3f4cdf22d51a4efd9002512facf9a1ee/tasks/38b05ed2b6e543abb33d0659b2adf8c4/output/log)
 - Время и пиковая память блока внимания и полного шага обучения для LongNet и плотного Classic в eager и Inductor. [Бенчмарк в ClearML](https://app.clear.ml/projects/3f4cdf22d51a4efd9002512facf9a1ee/tasks/239673b511594eecab76f5c15680e78b/output/log)
