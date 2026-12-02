@@ -1,6 +1,6 @@
 """Build the five figures embedded in final_reports/all_runs.md.
 
-Requires Matplotlib. The default input is the consolidated local all_runs.csv,
+Requires Matplotlib. The default input is the consolidated all_runs.csv,
 which includes the full-budget Classic and DeltaNet runs from ClearML.
 """
 
@@ -15,7 +15,7 @@ from matplotlib.lines import Line2D
 from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator
 
 REPOSITORY = Path(__file__).resolve().parents[2]
-DEFAULT_CSV = REPOSITORY / "local/reports/all-runs/all_runs.csv"
+DEFAULT_CSV = REPOSITORY / "final_reports/data/all_runs.csv"
 DEFAULT_OUTPUT = REPOSITORY / "final_reports/img/all_runs"
 
 TASKS = {
