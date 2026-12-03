@@ -123,61 +123,30 @@ def _longnet_group_squares(model: GPT2Config, time: int) -> int:
     return squares
 
 
-def estimate_step(config: TrainConfig, *, world_size: int = 1) -> StepFlops:
-    """Price one optimizer step across equally sized data-parallel ranks."""
-    _validate(config)
-    model = config.model
-    global_batch = config.schedule.batch_size
-    if world_size < 1 or global_batch % world_size:
-        raise ValueError("global batch must be divisible by a positive world_size")
-    batch = global_batch // world_size
-    time, width = config.dataset.input_seq_len, model.n_embd
-    tokens = batch * time
-    breakdown = {}
-    routing = None
+def _window_attention_span(model: GPT2Config, time: int) -> int:
+    if model.window_size is None:
+        raise ValueError("window_size is required for window attention variants")
+    n_global = (
+        model.n_layer // model.global_every
+        if model.attention == "window_hybrid" and model.global_every is not None
+        else 0
+    )
+    return (model.n_layer - n_global) * min(time, model.window_size) + n_global * time
 
-    def linear(name: str, inputs: int, outputs: int, layers: int = 1) -> None:
-        forward = 2 * tokens * inputs * outputs * layers
-        # Both floating-point input and weight require gradients at these sites.
-        breakdown[name] = {"forward": forward, "backward": 2 * forward}
 
-    if model.attention in ("classic", "moba", "longnet"):
-        linear("attention.qkv", width, 3 * width, model.n_layer)
-        linear("attention.output", width, width, model.n_layer)
-    if model.attention in ("classic", "longnet"):
-        group_squares = (
-            _longnet_group_squares(model, time)
-            if model.attention == "longnet"
-            else model.n_head * time**2
-        )
-        for name in ("attention.qk", "attention.av"):
-            forward = 2 * batch * (width // model.n_head) * model.n_layer * group_squares
-            breakdown[name] = {"forward": forward, "backward": 2 * forward}
-    elif model.attention == "moba":
-        moba_cost, routing = _moba_attention_cost(batch, time, model)
-        breakdown.update(moba_cost)
-    else:
-        breakdown.update(
-            {
-                f"attention.{name}": {key: value * model.n_layer for key, value in term.items()}
-                for name, term in delta_attention_cost(batch, time, width, model.n_head).items()
-            }
-        )
-    linear("mlp.expand", width, 4 * width, model.n_layer)
-    linear("mlp.contract", 4 * width, width, model.n_layer)
-    linear("lm_head", width, model.vocab_size)
-    # Evaluate nonlinear operators on the rank-local shape before summing work.
-    for term in breakdown.values():
-        term["forward"] *= world_size
-        term["backward"] *= world_size
-    forward = sum(term["forward"] for term in breakdown.values())
-    backward = sum(term["backward"] for term in breakdown.values())
-    metadata = {
+def _build_metadata(
+    model: GPT2Config,
+    global_batch: int,
+    time: int,
+    routing: dict[str, object] | None,
+    group_squares: int,
+) -> tuple[str, dict[str, object]]:
+    metadata: dict[str, object] = {
         "schema_version": 1,
         "shape": {
             "batch_size": global_batch,
             "sequence_length": time,
-            "hidden_size": width,
+            "hidden_size": model.n_embd,
             "num_heads": model.n_head,
             "num_layers": model.n_layer,
             "vocab_size": model.vocab_size,
@@ -224,4 +193,91 @@ def estimate_step(config: TrainConfig, *, world_size: int = 1) -> StepFlops:
             longnet_group_length_squared_sum=group_squares,
             longnet_matmul_forward_formula="2 * batch_size * head_dim * num_layers * sum(g^2)",
         )
+    elif model.attention == "window":
+        metadata.update(
+            included=["dense_matmul"],
+            causal_convention="sliding_window_band",
+            recompute="none",
+            window_size=model.window_size,
+        )
+    elif model.attention == "window_hybrid":
+        metadata.update(
+            included=["dense_matmul"],
+            causal_convention="interleaved_sliding_window_and_dense_square",
+            recompute="none",
+            window_size=model.window_size,
+            global_every=model.global_every,
+        )
+    return policy, metadata
+
+
+def _attention_breakdown(
+    model: GPT2Config, batch: int, time: int
+) -> tuple[dict[str, dict[str, int]], dict[str, object] | None, int]:
+    width = model.n_embd
+    breakdown: dict[str, dict[str, int]] = {}
+    routing = None
+    group_squares = 0
+    if model.attention in ("classic", "moba", "longnet", "window", "window_hybrid"):
+        for name, outputs in (("attention.qkv", 3 * width), ("attention.output", width)):
+            forward = 2 * batch * time * width * outputs * model.n_layer
+            breakdown[name] = {"forward": forward, "backward": 2 * forward}
+    if model.attention in ("classic", "longnet"):
+        group_squares = (
+            _longnet_group_squares(model, time)
+            if model.attention == "longnet"
+            else model.n_head * time**2
+        )
+        for name in ("attention.qk", "attention.av"):
+            forward = 2 * batch * (width // model.n_head) * model.n_layer * group_squares
+            breakdown[name] = {"forward": forward, "backward": 2 * forward}
+    elif model.attention in ("window", "window_hybrid"):
+        span = _window_attention_span(model, time)
+        for name in ("attention.qk", "attention.av"):
+            forward = 2 * batch * time * width * span
+            breakdown[name] = {"forward": forward, "backward": 2 * forward}
+    elif model.attention == "moba":
+        moba_cost, routing = _moba_attention_cost(batch, time, model)
+        breakdown.update(moba_cost)
+    else:
+        breakdown.update(
+            {
+                f"attention.{name}": {key: value * model.n_layer for key, value in term.items()}
+                for name, term in delta_attention_cost(batch, time, width, model.n_head).items()
+            }
+        )
+    return breakdown, routing, group_squares
+
+
+def _add_mlp_and_head(
+    breakdown: dict[str, dict[str, int]], model: GPT2Config, tokens: int
+) -> None:
+    width = model.n_embd
+    for name, inputs, outputs, layers in (
+        ("mlp.expand", width, 4 * width, model.n_layer),
+        ("mlp.contract", 4 * width, width, model.n_layer),
+        ("lm_head", width, model.vocab_size, 1),
+    ):
+        forward = 2 * tokens * inputs * outputs * layers
+        breakdown[name] = {"forward": forward, "backward": 2 * forward}
+
+
+def estimate_step(config: TrainConfig, *, world_size: int = 1) -> StepFlops:
+    """Price one optimizer step across equally sized data-parallel ranks."""
+    _validate(config)
+    model = config.model
+    global_batch = config.schedule.batch_size
+    if world_size < 1 or global_batch % world_size:
+        raise ValueError("global batch must be divisible by a positive world_size")
+    batch = global_batch // world_size
+    time = config.dataset.input_seq_len
+    breakdown, routing, group_squares = _attention_breakdown(model, batch, time)
+    _add_mlp_and_head(breakdown, model, batch * time)
+    # Evaluate nonlinear operators on the rank-local shape before summing work.
+    for term in breakdown.values():
+        term["forward"] *= world_size
+        term["backward"] *= world_size
+    forward = sum(term["forward"] for term in breakdown.values())
+    backward = sum(term["backward"] for term in breakdown.values())
+    policy, metadata = _build_metadata(model, global_batch, time, routing, group_squares)
     return StepFlops(policy, forward, backward, forward + backward, breakdown, metadata)

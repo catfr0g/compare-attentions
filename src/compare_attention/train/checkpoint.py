@@ -352,6 +352,8 @@ def _validate_model(state, model):
     for name, tensor in list(model.named_parameters(remove_duplicate=False)) + list(
         model.named_buffers(remove_duplicate=False)
     ):
+        if name not in expected:
+            continue
         canonical = aliases.setdefault(id(tensor), name)
         left = state[name].cpu().contiguous().reshape(-1).view(torch.uint8)
         right = state[canonical].cpu().contiguous().reshape(-1).view(torch.uint8)
