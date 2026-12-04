@@ -1,4 +1,4 @@
-"""Build the figures embedded in final_reports/all_runs.md.
+"""Build the figures embedded in final_reports/report.md.
 
 Requires Matplotlib. The default input is the consolidated all_runs.csv,
 which includes the full-budget Classic and DeltaNet runs from ClearML.
@@ -468,76 +468,72 @@ def plot_validation(runs, output):
 
 
 def plot_training_efficiency(runs, output):
-    fig, axes = plt.subplots(2, 2, figsize=(11.8, 8.0), sharex="col", sharey="row")
-    fig.subplots_adjust(left=0.125, right=0.965, top=0.82, bottom=0.14, wspace=0.30, hspace=0.42)
+    fig, axes = plt.subplots(2, 1, figsize=(11.8, 7.6), sharex=True)
+    fig.subplots_adjust(left=0.11, right=0.965, top=0.78, bottom=0.19, hspace=0.23)
     header(
         fig,
         "Скорость обучения и пиковая GPU-память",
         "Глобальная пропускная способность · память на GPU измеряемого процесса",
     )
-    for column, (device, pair) in enumerate(HARDWARE):
-        for row_index, (metric, label, scale) in enumerate(
-            [
-                ("train_tokens_per_second", "Тыс. токенов/с ↑", 0.001),
-                ("peak_gpu_gib", "Пик памяти, ГиБ ↓", 1),
-            ]
-        ):
-            ax = axes[row_index, column]
-            ax.spines.left.set_visible(True)
-            ax.spines.left.set_color("#d6dfe8")
-            ax.grid(axis="y")
-            ax.set_ylim(0, 1450 if row_index == 0 else 4.5)
-            ax.yaxis.set_major_locator(MaxNLocator(5))
-            ax.yaxis.set_major_formatter(
-                FuncFormatter(lambda value, _: f"{value:g}".replace(".", ","))
+    metrics = [
+        ("train_tokens_per_second", "Тыс. токенов/с ↑", 0.001),
+        ("peak_gpu_gib", "Пик памяти, ГиБ ↓", 1),
+    ]
+    width = 0.12
+    for ax, (metric, label, scale) in zip(axes, metrics):
+        ax.spines.left.set_visible(True)
+        ax.spines.left.set_color("#d6dfe8")
+        ax.grid(axis="y")
+        ax.set_ylabel(label)
+        ax.yaxis.set_major_locator(MaxNLocator(5))
+        ax.yaxis.set_major_formatter(
+            FuncFormatter(lambda value, _: f"{value:g}".replace(".", ","))
+        )
+        for index, method in enumerate(MAIN_METHODS):
+            offset = (index - (len(MAIN_METHODS) - 1) / 2) * (width + 0.015)
+            name, color = METHODS[method]
+            groups = [values(runs, task, method, metric, scale) for task in TASKS]
+            x = [j + offset for j in range(len(TASKS))]
+            ax.bar(
+                x,
+                list(map(average, groups)),
+                width=width,
+                color=color,
+                alpha=0.83,
+                label=name + ("*" if method in WINDOW_METHODS else ""),
+                zorder=2,
             )
-            if column == 0:
-                ax.set_ylabel(label)
-            ax.set_xticks(range(len(TASKS)), ["MQAR-K64", "RULER", "Sorting", "Tiny\nShakespeare"])
-            ax.tick_params(axis="x", labelbottom=True)
-            width = 0.19 if len(pair) == 4 else 0.30
-            for index, method in enumerate(pair):
-                offset = (index - (len(pair) - 1) / 2) * (width + 0.035)
-                name, color = METHODS[method]
-                groups = [values(runs, task, method, metric, scale) for task in TASKS]
-                x = [j + offset for j in range(len(TASKS))]
-                ax.bar(
-                    x,
-                    list(map(average, groups)),
-                    width=width,
-                    color=color,
-                    alpha=0.83,
-                    label=name,
-                    zorder=2,
-                )
-                for x0, series in enumerate(groups):
-                    for seed_index, (seed, marker) in enumerate(SEED_MARKERS.items()):
-                        dx = (seed_index - 1) * width / 4
-                        if seed in series:
-                            ax.scatter(
-                                x[x0] + dx,
-                                series[seed],
-                                s=17,
-                                marker=marker,
-                                facecolor="white",
-                                edgecolor=color,
-                                linewidth=0.8,
-                                zorder=3,
-                            )
-            if row_index == 0:
-                ax.set_title(device, loc="left", pad=9, fontsize=13)
-                ax.legend(
-                    loc="upper left",
-                    frameon=False,
-                    handlelength=1,
-                    fontsize=9,
-                    ncol=2,
-                    borderpad=0.25,
-                )
+            for position, series in zip(x, groups):
+                for seed_index, (seed, marker) in enumerate(SEED_MARKERS.items()):
+                    if seed in series:
+                        ax.scatter(
+                            position + (seed_index - 1) * width / 4,
+                            series[seed],
+                            s=17,
+                            marker=marker,
+                            facecolor="white",
+                            edgecolor=color,
+                            linewidth=0.8,
+                            zorder=3,
+                        )
+        ax.set_ylim(bottom=0)
+
+    axes[-1].set_xticks(range(len(TASKS)), list(TASKS.values()))
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(
+        handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.86), ncol=6, frameon=False
+    )
     fig.text(
         0.055,
-        0.038,
+        0.083,
         "Столбцы — средние по seed · маркеры — 202 (круг), 303 (квадрат), 404 (треугольник)",
+        fontsize=10,
+        color="#42536b",
+    )
+    fig.text(
+        0.055,
+        0.048,
+        "* Window и Window Hybrid запускались на 1 × RTX 3060 Laptop. Остальные модели — на 2 × Tesla T4 (DDP).",
         fontsize=10,
         color="#42536b",
     )
