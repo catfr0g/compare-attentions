@@ -90,4 +90,3 @@ LongNet обрабатывал в 2,05–3,74 раза больше токено
 - [Exact match Classic и DeltaNet на валидации RULER](../docs/ruler-three-seed-results.md)
 - [Адаптер Vanilla DeltaNet](../src/compare_attention/models/deltanet.py) и [параметры слоя](../docs/flops-delta.md#поддерживаемый-контракт)
 
-[^efficiency-hardware]: Window и Window Hybrid запускались на одной RTX 3060 Laptop с локальным батчем 64 и CUDA 12.8. Classic, DeltaNet, LongNet и MoBA запускались на двух Tesla T4 с DDP и локальным батчем 32. В выгрузке для LongNet и MoBA указана CUDA 13.0.
