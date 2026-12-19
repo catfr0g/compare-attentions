@@ -89,4 +89,3 @@ LongNet обрабатывал в 2,05–3,74 раза больше токено
 - [Тестовые оценки LongNet и MoBA](sparse_attn.md#качество-на-тестовых-выборках)
 - [Расчёт FLOPs](../src/compare_attention/train/flops.py) и [скрипт построения графиков](report_gen/plot_all_runs.py)
 
-[^efficiency-hardware]: Window и Window Hybrid обучались на одной RTX 3060 Laptop. Classic, DeltaNet, LongNet и MoBA обучались на двух Tesla T4.
